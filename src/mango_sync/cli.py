@@ -50,6 +50,8 @@ def main(argv=None):
     a.add_argument("where", choices=["local", "scratch"])
     sub.add_parser("login", help="log in to ManGO in the browser")
     args = p.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")    # file names the console cannot show
 
     params = {}
     kind = args.kind

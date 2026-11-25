@@ -88,6 +88,8 @@ def open_session(timeout=30):
     test = os.environ.get("MANGO_TEST_LOGIN")    # host:port:user:password:zone
     if test:
         host, port, user, password, zone = test.split(":")
+        import irods.client_configuration as client
+        client.data_objects.allow_redirect = False
         s = iRODSSession(host=host, port=int(port), user=user, password=password,
                          zone=zone)
     else:
