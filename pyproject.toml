@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mango-sync"
+version = "0.1.0"
+description = "Upload, download, copy and clean up lab data on KU Leuven ManGO, with checks at every step"
+requires-python = ">=3.10"
+dependencies = [
+    # 3.3.x only: transfer.py uses the client's raw file handle
+    "python-irodsclient>=3.3,<3.4",
+    "mango_auth>=0.0.11",
+    "send2trash>=1.8",
+    "PySide6-Essentials>=6.6",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+mango-sync = "mango_sync.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src", "tests"]

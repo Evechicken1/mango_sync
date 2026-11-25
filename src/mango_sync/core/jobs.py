@@ -1,0 +1,701 @@
+"""The jobs behind the buttons: upload, download, scratch copy, clean up.
+
+Each job is independent. A job reports through ctx.emit(type, **fields):
+  phase(text)  plan(files, bytes)  progress(done, total, name)  note(text)
+  waiting(seconds_left)  result(status, path, ...)  units(units)  done(...)
+"""
+
+import csv
+import datetime as dt
+import os
+import stat
+import time
+
+from . import config
+from .connection import (
+    CHECKSUM_TIMEOUT, Connection, LoginRequired, OutageTooLong, is_auth_error,
+)
+from .transfer import (
+    Conflict, Downloader, FileChanged, Journal, Uploader, copy_file, is_part,
+)
+from .verify import HashCache, Verifier, checksum_equal, hash_file, same_content
+
+JUNK = {".ds_store", "thumbs.db", "desktop.ini"}
+BUSY_SECONDS = 120       # changed more recently than this: may still be recording
+
+
+def is_junk(name):
+    return name.lower() in JUNK or name.startswith("._")
+
+
+class Context:
+    def __init__(self, settings, emit, opener=None, retry_wait=10):
+        self.settings, self.emit = settings, emit
+        patience = settings.outage_minutes * 60
+
+        def waiting(left):
+            emit("waiting", seconds_left=int(left))
+        self.conn = Connection(patience, retry_wait, 30, opener, waiting)
+        self.check_conn = Connection(patience, retry_wait, CHECKSUM_TIMEOUT, opener, waiting)
+        self.cache = HashCache(os.path.join(config.state_dir(), "hash_cache.json"))
+        self.verifier = Verifier(self.check_conn, self.cache)
+        self.journal = Journal()
+        self.totals = {}
+        self._done = self._total = 0
+        self._name, self._last = "", 0.0
+
+    def close(self):
+        self.cache.save()
+        self.conn.close()
+        self.check_conn.close()
+
+    def result(self, status, path, **extra):
+        self.totals[status] = self.totals.get(status, 0) + 1
+        self.emit("result", status=status, path=path, **extra)
+
+    def start(self, items, total):
+        self._done, self._total = 0, total
+        self.emit("plan", files=items, bytes=total)
+
+    def file(self, name):
+        self._name = name
+        self._tick(True)
+
+    def add(self, n):
+        self._done += n
+        self._tick(False)
+
+    def _tick(self, force):
+        now = time.monotonic()
+        if force or now - self._last > 0.2:
+            self._last = now
+            self.emit("progress", done=max(0, self._done), total=self._total, name=self._name)
+
+    def finish(self, **extra):
+        self._tick(True)
+        self.emit("done", totals=self.totals, **extra)
+
+
+# --------------------------------------------------------------------------
+# Listing
+# --------------------------------------------------------------------------
+class LocalFile:
+    __slots__ = ("rel", "path", "size", "mtime", "mtime_ns")
+
+    def __init__(self, rel, path):
+        st = os.stat(path)
+        self.rel, self.path, self.size = rel, path, st.st_size
+        self.mtime, self.mtime_ns = st.st_mtime, st.st_mtime_ns
+
+    @property
+    def busy(self):
+        return time.time() - self.mtime < BUSY_SECONDS
+
+
+def walk(folder, junk=None):
+    """Every file below folder as LocalFile, sorted; junk paths go into `junk`."""
+    out = []
+
+    def fail(exc):
+        raise exc       # an unreadable folder must not look like an empty one
+    for root, dirs, files in os.walk(folder, onerror=fail):
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            if is_junk(name):
+                if junk is not None:
+                    junk.append(path)
+                continue
+            if is_part(name):
+                continue
+            out.append(LocalFile(os.path.relpath(path, folder).replace(os.sep, "/"), path))
+    return out
+
+
+class Replica:
+    __slots__ = ("size", "checksum", "good", "modified")
+
+    def __init__(self, size, checksum, good, modified):
+        self.size, self.checksum, self.good, self.modified = size, checksum, good, modified
+
+
+def server_index(conn, coll):
+    """{relative path: [Replica]} of everything below coll, in one query."""
+    if not conn.collection_exists(coll):
+        return {}
+
+    def op(s):
+        from irods.column import Like
+        from irods.models import Collection, DataObject as D
+        prefix, index = coll.rstrip("/") + "/", {}
+        for filt in (Collection.name == coll, Like(Collection.name, prefix + "%")):
+            rows = s.query(Collection.name, D.name, D.size, D.checksum, D.replica_status,
+                           D.modify_time, D.replica_number).filter(filt)
+            for row in rows:
+                cname = row[Collection.name]
+                if cname != coll and not cname.startswith(prefix):
+                    continue        # LIKE's "_" also matches other characters
+                name = row[D.name]
+                if is_part(name):
+                    continue
+                index.setdefault(f"{cname}/{name}"[len(prefix):], []).append(Replica(
+                    int(row[D.size]), row[D.checksum] or None,
+                    str(row[D.replica_status]) == "1", row[D.modify_time]))
+        return index
+    return conn.run(op)
+
+
+def compare(lf, reps, size_only, ctx):
+    """('new'|'same'|'differs', reason) for a local file and its server replicas."""
+    if not reps:
+        return "new", ""
+    good = [r for r in reps if r.good]
+    if not good:
+        return "differs", "the copy on ManGO is incomplete"
+    if any(r.size != lf.size for r in good):
+        return "differs", "size differs"
+    if size_only:
+        return "same", "same size"
+    rec = hash_file(lf.path, ctx.cache)
+    if all(checksum_equal(r.checksum, rec) for r in good):
+        return "same", "identical"
+    return "check", ""
+
+
+def _when(ts):
+    return dt.datetime.fromtimestamp(ts).isoformat(" ", "minutes")
+
+
+def _server_when(reps):
+    m = reps[0].modified if reps else None
+    if m is None:
+        return ""
+    if m.tzinfo is None:
+        m = m.replace(tzinfo=dt.timezone.utc)
+    return m.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
+def _conflict(ctx, lf, remote, reps, why):
+    ctx.result("conflict", lf.path, remote=remote, reason=why,
+               local_size=lf.size, local_date=_when(lf.mtime),
+               remote_size=reps[0].size if reps else 0, remote_date=_server_when(reps))
+
+
+def _stops_job(exc):
+    return isinstance(exc, (LoginRequired, OutageTooLong)) or is_auth_error(exc)
+
+
+def _error(ctx, path, exc):
+    """Report one failed file, or stop the job if nothing else can work either."""
+    if _stops_job(exc):
+        raise exc
+    ctx.result("error", path, reason=f"{exc}" or type(exc).__name__)
+
+
+# --------------------------------------------------------------------------
+# Upload
+# --------------------------------------------------------------------------
+def upload(ctx, folders=None, preview=False, replace=None, **_):
+    """folders: local paths to include (None = all). replace: [[local, remote]]
+    that a person approved; then only those are uploaded."""
+    if replace:
+        return _replace(ctx, replace)
+    new, check = [], []
+    for f in ctx.settings.folders:
+        if folders is not None and f.local not in folders:
+            continue
+        ctx.emit("phase", text=f"Comparing {f.local} with ManGO")
+        if not os.path.isdir(f.local):
+            ctx.result("error", f.local, reason="folder not found on this PC")
+            continue
+        index = server_index(ctx.conn, f.collection)
+        for lf in walk(f.local):
+            remote, reps = f"{f.collection}/{lf.rel}", index.get(lf.rel, [])
+            if lf.busy:
+                ctx.result("busy", lf.path)
+            elif not reps:
+                new.append((lf, remote))
+            else:
+                check.append((lf, remote, reps))
+
+    if preview:
+        for lf, remote in new:
+            ctx.result("new", lf.path, remote=remote, size=lf.size)
+        for lf, remote, reps in check:
+            state, why = compare(lf, reps, True, ctx)
+            if state == "differs":
+                _conflict(ctx, lf, remote, reps, why)
+            else:
+                ctx.result("present", lf.path)
+        return ctx.finish(bytes=sum(lf.size for lf, _ in new), preview=True)
+
+    ctx.emit("phase", text="Uploading")
+    ctx.start(len(new), sum(lf.size for lf, _ in new))
+    up, made = _uploader(ctx), set()
+    for lf, remote in new:
+        ctx.file(lf.path)
+        before = ctx._done
+        try:
+            parent = remote.rsplit("/", 1)[0]
+            if parent not in made:
+                ctx.conn.make_collection(parent)
+                made.add(parent)
+            up.upload(lf.path, remote)
+            ctx.result("uploaded", lf.path, remote=remote, size=lf.size)
+        except FileChanged:
+            ctx.result("busy", lf.path)
+        except Conflict as exc:
+            obj = ctx.conn.stat(remote)
+            _conflict(ctx, lf, remote,
+                      [Replica(r.size, r.checksum, True, r.modify_time)
+                       for r in (obj.replicas if obj else [])], str(exc))
+        except Exception as exc:  # noqa: BLE001 -- one bad file never stops the rest
+            _error(ctx, lf.path, exc)
+        ctx.add(before + lf.size - ctx._done)
+
+    ctx.emit("phase", text="Checking files that were already on ManGO")
+    ctx.start(len(check), sum(lf.size for lf, *_ in check))
+    for lf, remote, reps in check:
+        ctx.file(lf.path)
+        try:
+            state, why = compare(lf, reps, False, ctx)
+            if state == "check":
+                ok, why = ctx.verifier.check(lf.path, remote, fresh=False)
+                state = "same" if ok else "differs"
+            if state == "same":
+                ctx.journal.done(remote)
+                ctx.result("identical", lf.path)
+            else:
+                _conflict(ctx, lf, remote, reps, why)
+        except Exception as exc:  # noqa: BLE001
+            _error(ctx, lf.path, exc)
+        ctx.add(lf.size)
+    ctx.finish()
+
+
+def _uploader(ctx):
+    return Uploader(ctx.conn, ctx.verifier, ctx.journal, ctx.add,
+                    lambda text: ctx.emit("note", text=text))
+
+
+def _replace(ctx, pairs):
+    ctx.emit("phase", text="Replacing the files you chose")
+    ctx.start(len(pairs), sum(os.path.getsize(p) for p, _ in pairs))
+    up = _uploader(ctx)
+    for local, remote in pairs:
+        ctx.file(local)
+        try:
+            up.upload(local, remote, replace=True)
+            ctx.result("replaced", local, remote=remote)
+        except Exception as exc:  # noqa: BLE001
+            _error(ctx, local, exc)
+    ctx.finish()
+
+
+# --------------------------------------------------------------------------
+# Download
+# --------------------------------------------------------------------------
+def read_sessions(csv_path):
+    """Ordered unique '<date>_<animal_name>' keys of an exp_info CSV."""
+    with open(csv_path, newline="", encoding="utf-8-sig") as fh:
+        rows = csv.DictReader(fh)
+        missing = {"date", "animal_name"} - set(rows.fieldnames or [])
+        if missing:
+            raise ValueError("The CSV has no column " + " / ".join(sorted(missing)))
+        keys = (f"{(r['date'] or '').strip()}_{(r['animal_name'] or '').strip()}"
+                for r in rows)
+        return list(dict.fromkeys(k for k in keys
+                                  if not k.startswith("_") and not k.endswith("_")))
+
+
+def list_sessions(ctx, types=None, **_):
+    """Session folders on ManGO: {session: [types]}."""
+    found = {}
+    for t in types or ctx.settings.download_types:
+        coll = f"{ctx.settings.raw_root}/{t}"
+        if ctx.conn.collection_exists(coll):
+            for name in ctx.conn.list_collections(coll):
+                found.setdefault(name, []).append(t)
+    ctx.emit("sessions", sessions=found)
+    ctx.finish()
+
+
+def _safe(rel):
+    return not any(p in ("", ".", "..") or set(p) & set('\\:*?"<>|') for p in rel.split("/"))
+
+
+def download(ctx, sessions, types=None, target=None, preview=False, replace=None, **_):
+    """replace: local paths a person approved to overwrite."""
+    s = ctx.settings
+    target, replace = target or s.download_target, set(replace or [])
+    new, check = [], []
+    for sess in sessions:
+        for t in types or s.download_types:
+            coll = f"{s.raw_root}/{t}/{sess}"
+            ctx.emit("phase", text=f"Listing {t}/{sess}")
+            index = server_index(ctx.conn, coll)
+            if not index:
+                ctx.result("missing", f"{t}/{sess}")
+            for rel, reps in sorted(index.items()):
+                if not _safe(rel):
+                    ctx.result("error", f"{coll}/{rel}", reason="name not allowed on Windows")
+                    continue
+                item = (os.path.join(target, t, sess, *rel.split("/")), f"{coll}/{rel}", reps)
+                fresh = not os.path.exists(item[0]) or item[0] in replace
+                (new if fresh else check).append(item)
+    if replace:
+        new, check = [i for i in new if i[0] in replace], []
+
+    if preview:
+        for local, remote, reps in new:
+            ctx.result("new", local, remote=remote, size=reps[0].size)
+        for local, remote, reps in check:
+            same = os.path.getsize(local) == reps[0].size
+            if same:
+                ctx.result("present", local)
+            else:
+                _conflict(ctx, LocalFile("", local), remote, reps, "size differs")
+        return ctx.finish(bytes=sum(i[2][0].size for i in new), preview=True)
+
+    ctx.emit("phase", text="Downloading")
+    ctx.start(len(new), sum(i[2][0].size for i in new))
+    down = Downloader(ctx.conn, ctx.verifier, ctx.journal, ctx.add,
+                      lambda text: ctx.emit("note", text=text))
+    for local, remote, reps in new:
+        ctx.file(remote)
+        before = ctx._done
+        try:
+            down.download(remote, local, replace=local in replace)
+            ctx.result("downloaded", local, size=reps[0].size)
+        except Exception as exc:  # noqa: BLE001
+            _error(ctx, local, exc)
+        ctx.add(before + reps[0].size - ctx._done)
+
+    ctx.emit("phase", text="Checking files that were already here")
+    ctx.start(len(check), sum(i[2][0].size for i in check))
+    for local, remote, reps in check:
+        ctx.file(local)
+        try:
+            ok, why = ctx.verifier.check(local, remote, fresh=False)
+            if ok:
+                ctx.result("identical", local)
+            else:
+                _conflict(ctx, LocalFile("", local), remote, reps, why)
+        except Exception as exc:  # noqa: BLE001
+            _error(ctx, local, exc)
+        ctx.add(reps[0].size)
+    ctx.finish()
+
+
+# --------------------------------------------------------------------------
+# Scratch copy (needs no ManGO login)
+# --------------------------------------------------------------------------
+def local_days(settings):
+    """{day: [(type, session folder name)]} of session folders on this PC."""
+    days = {}
+    for f in settings.folders:
+        if os.path.isdir(f.local):
+            for e in os.scandir(f.local):
+                day = e.name.split("_", 1)[0]
+                if e.is_dir() and "_" in e.name and day.isdigit():
+                    days.setdefault(day, []).append((f.type_name, e.name))
+    return days
+
+
+def scratch_copy(ctx, days, preview=False, replace=None, **_):
+    s, replace = ctx.settings, set(replace or [])
+    if not os.path.isdir(s.scratch_raw):
+        raise FileNotFoundError(f"Scratch drive not connected: {s.scratch_raw}")
+    new, check = [], []
+    for f in s.folders:
+        if not os.path.isdir(f.local):
+            ctx.result("error", f.local, reason="folder not found on this PC")
+            continue
+        for e in sorted(os.scandir(f.local), key=lambda e: e.name):
+            if not e.is_dir() or e.name.split("_", 1)[0] not in days or "_" not in e.name:
+                continue
+            for lf in walk(e.path):
+                dst = os.path.join(s.scratch_raw, f.type_name, e.name, *lf.rel.split("/"))
+                if lf.busy:
+                    ctx.result("busy", lf.path)
+                elif not os.path.exists(dst) or dst in replace:
+                    new.append((lf, dst))
+                else:
+                    check.append((lf, dst))
+    if replace:
+        new, check = [i for i in new if i[1] in replace], []
+
+    def differs(lf, dst, why):
+        st = os.stat(dst)
+        ctx.result("conflict", lf.path, remote=dst, reason=why, local_size=lf.size,
+                   local_date=_when(lf.mtime), remote_size=st.st_size,
+                   remote_date=_when(st.st_mtime))
+
+    if preview:
+        for lf, dst in new:
+            ctx.result("new", lf.path, remote=dst, size=lf.size)
+        for lf, dst in check:
+            if os.path.getsize(dst) == lf.size:
+                ctx.result("present", lf.path)
+            else:
+                differs(lf, dst, "size differs")
+        return ctx.finish(bytes=sum(lf.size for lf, _ in new), preview=True)
+
+    ctx.emit("phase", text="Copying to the scratch drive")
+    ctx.start(len(new), sum(lf.size for lf, _ in new))
+    for lf, dst in new:
+        ctx.file(lf.path)
+        before = ctx._done
+        try:
+            copy_file(lf.path, dst, ctx.cache, ctx.add, replace=dst in replace)
+            ctx.result("copied", lf.path, remote=dst, size=lf.size)
+        except FileChanged:
+            ctx.result("busy", lf.path)
+        except Exception as exc:  # noqa: BLE001
+            _error(ctx, lf.path, exc)
+        ctx.add(before + lf.size - ctx._done)
+
+    ctx.emit("phase", text="Checking files that were already on scratch")
+    ctx.start(len(check), sum(lf.size for lf, _ in check))
+    for lf, dst in check:
+        ctx.file(lf.path)
+        try:
+            ok, why = same_content(lf.path, dst, ctx.cache, refresh=False)
+            if ok:
+                ctx.result("identical", lf.path)
+            else:
+                differs(lf, dst, why)
+        except Exception as exc:  # noqa: BLE001
+            _error(ctx, lf.path, exc)
+        ctx.add(lf.size)
+    ctx.finish()
+
+
+# --------------------------------------------------------------------------
+# Clean up
+# --------------------------------------------------------------------------
+SCRATCH_TOPS = {"raw_data": "raw", "preprocessed_data": "preprocessed"}
+
+
+def cleanup_places(settings, where):
+    """[(label, folder on disk, collection)]: each subfolder is one unit."""
+    if where == "local":
+        return [(f.type_name, f.local, f.collection) for f in settings.folders
+                if os.path.isdir(f.local)]
+    out = []
+    for top, sub in SCRATCH_TOPS.items():
+        top_dir = os.path.join(settings.scratch_root, top)
+        if os.path.isdir(top_dir):
+            for e in sorted(os.scandir(top_dir), key=lambda e: e.name.lower()):
+                if e.is_dir():
+                    out.append((f"{top}/{e.name}", e.path,
+                                f"{settings.server_root.rstrip('/')}/{sub}/{e.name}"))
+    return out
+
+
+def unit_files(path, collection, junk=None):
+    """[(LocalFile, server path)] of one unit (a folder or a loose file)."""
+    name = os.path.basename(path)
+    if os.path.isdir(path):
+        return [(lf, f"{collection}/{name}/{lf.rel}") for lf in walk(path, junk)]
+    return [(LocalFile(name, path), f"{collection}/{name}")]
+
+
+def has_parts(path):
+    return os.path.isdir(path) and any(
+        is_part(n) for _, _, files in os.walk(path) for n in files)
+
+
+def cleanup_check(ctx, where, **_):
+    """Which units are completely on ManGO? Deletes nothing."""
+    units, hashing = [], []
+    for label, folder, coll in cleanup_places(ctx.settings, where):
+        ctx.emit("phase", text=f"Comparing {label}")
+        index = server_index(ctx.conn, coll)
+        for e in sorted(os.scandir(folder), key=lambda e: e.name.lower()):
+            if is_junk(e.name) or is_part(e.name):
+                continue
+            unit = {"label": label, "name": e.name, "path": e.path, "collection": coll,
+                    "files": 0, "bytes": 0, "status": "", "reason": ""}
+            units.append(unit)
+            try:
+                files = unit_files(e.path, coll)
+            except OSError as exc:
+                unit.update(status="error", reason=str(exc))
+                continue
+            unit.update(files=len(files), bytes=sum(lf.size for lf, _ in files))
+            if where == "local":
+                unit["on_scratch"] = _on_scratch(ctx.settings, label, e.name, files)
+            states = [compare(lf, index.get(r[len(coll) + 1:], []), True, ctx)
+                      for lf, r in files]
+            kinds = {k for k, _ in states}
+            if not files:
+                unit.update(status="empty")
+            elif any(lf.busy for lf, _ in files) or has_parts(e.path):
+                unit.update(status="busy", reason="changed in the last minutes, or unfinished")
+            elif kinds == {"new"}:
+                unit.update(status="not uploaded")
+            elif kinds != {"same"}:
+                bad = [f"{lf.rel}: {w or 'not on ManGO'}"
+                       for (lf, _), (k, w) in zip(files, states) if k != "same"]
+                unit.update(status="incomplete", reason="; ".join(bad[:3]) +
+                            (f" and {len(bad) - 3} more" if len(bad) > 3 else ""))
+            else:
+                hashing.append((unit, files))
+    ctx.emit("phase", text="Comparing contents")
+    ctx.start(len(hashing), sum(u["bytes"] for u, _ in hashing))
+    for unit, files in hashing:
+        unit["status"] = "safe"
+        for lf, remote in files:
+            ctx.file(lf.path)
+            try:
+                ok, why = ctx.verifier.check(lf.path, remote, fresh=False)
+            except Exception as exc:  # noqa: BLE001
+                if _stops_job(exc):
+                    raise
+                ok, why = False, str(exc)
+            if not ok:
+                unit.update(status="differs", reason=f"{lf.rel}: {why}")
+            ctx.add(lf.size)
+    ctx.emit("units", units=units)
+    ctx.finish()
+
+
+def _on_scratch(settings, type_name, name, files):
+    if not os.path.isdir(settings.scratch_raw):
+        return None         # unknown
+    base = os.path.join(settings.scratch_raw, type_name)
+    for lf, _ in files:
+        rel = lf.rel.split("/") if lf.rel == name else [name, *lf.rel.split("/")]
+        p = os.path.join(base, *rel)
+        if not os.path.exists(p) or os.path.getsize(p) != lf.size:
+            return False
+    return True
+
+
+def is_fixed_drive(path):
+    """True for a disk inside this PC (its Recycle Bin works)."""
+    try:
+        import ctypes
+        root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
+        return ctypes.windll.kernel32.GetDriveTypeW(root) == 3
+    except (AttributeError, OSError):
+        return False
+
+
+def cleanup_delete(ctx, where, paths, confirm="", trash=None, **_):
+    """Delete units after checking every file once more, with ManGO re-reading
+    its stored bytes. All files of a unit must pass before any is deleted."""
+    if trash is None:
+        from send2trash import send2trash as trash
+    # only folders/files that are direct children of a configured place
+    allowed = {}
+    for label, folder, coll in cleanup_places(ctx.settings, where):
+        for e in os.scandir(folder):
+            allowed[os.path.normcase(e.path)] = (label, coll)
+    chosen = []
+    for p in paths:
+        hit = allowed.get(os.path.normcase(p))
+        if hit is None:
+            ctx.result("kept", p, reason="not inside a configured folder")
+        else:
+            chosen.append((p, hit[1]))
+    permanent = [p for p, _ in chosen if not is_fixed_drive(p)]
+    if permanent and confirm != "DELETE":
+        raise PermissionError("permanent deletion was not confirmed")
+
+    total = 0
+    for p, coll in chosen:
+        try:
+            total += sum(lf.size for lf, _ in unit_files(p, coll))
+        except OSError:
+            pass
+    ctx.emit("phase", text="Checking once more, then deleting")
+    ctx.start(len(chosen), total)
+    freed = 0
+    for path, coll in chosen:
+        ctx.file(path)
+        try:
+            freed += _delete_unit(ctx, path, coll, trash)
+        except Exception as exc:  # noqa: BLE001
+            if _stops_job(exc):
+                raise
+            ctx.result("kept", path, reason=str(exc) or type(exc).__name__)
+    ctx.finish(freed=freed)
+
+
+def _delete_unit(ctx, path, coll, trash):
+    junk = []
+    files = unit_files(path, coll, junk)
+    if not files:
+        raise RuntimeError("no files")
+    if has_parts(path):
+        raise RuntimeError("contains an unfinished transfer")
+    for lf, remote in files:
+        if lf.busy:
+            raise RuntimeError(f"{lf.rel} changed in the last minutes")
+        ok, why = ctx.verifier.check(lf.path, remote, fresh=True)
+        if not ok:
+            raise RuntimeError(f"{lf.rel}: {why}")
+        ctx.add(lf.size)
+    again = {lf.path: (lf.size, lf.mtime_ns) for lf, _ in unit_files(path, coll)}
+    if again != {lf.path: (lf.size, lf.mtime_ns) for lf, _ in files}:
+        raise RuntimeError("the folder changed while it was being checked")
+    recycle, size = is_fixed_drive(path), 0
+    for lf, _ in files:
+        _remove(lf.path, recycle, trash)
+        size += lf.size
+        ctx.emit("log", text=f"deleted {lf.path} ({lf.size} bytes)")
+    for p in junk:
+        _remove(p, False, trash)
+    if os.path.isdir(path):
+        for root, _dirs, _files in os.walk(path, topdown=False):
+            try:
+                os.rmdir(root)
+            except OSError:
+                pass        # something new appeared: leave it
+    ctx.result("recycled" if recycle else "deleted", path, size=size)
+    return size
+
+
+def _remove(path, recycle, trash):
+    if recycle:
+        trash(path)         # no fallback: if the Recycle Bin fails, the file stays
+        return
+    try:
+        os.remove(path)
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE)
+        os.remove(path)
+
+
+# --------------------------------------------------------------------------
+# Small questions from the GUI
+# --------------------------------------------------------------------------
+def check_login(ctx, **_):
+    ok = ctx.conn.collection_exists(ctx.settings.server_root)
+    ctx.emit("login", ok=True, root_exists=ok)
+    ctx.finish()
+
+
+def ls(ctx, path, **_):
+    ctx.emit("listing", path=path, names=ctx.conn.list_collections(path))
+    ctx.finish()
+
+
+def login(ctx, **_):
+    """Browser login; writes ~/.irods like the mango_auth command does."""
+    from mango_auth import iinit
+    s = ctx.settings
+    iinit(s.user_name, s.zone, s.host)
+    ctx.emit("login", ok=True, root_exists=None)
+    ctx.finish()
+
+
+JOBS = {"upload": upload, "download": download, "scratch_copy": scratch_copy,
+        "cleanup_check": cleanup_check, "cleanup_delete": cleanup_delete,
+        "list_sessions": list_sessions, "check_login": check_login, "ls": ls,
+        "login": login}
+# these transfer or delete: one at a time, kept in the history
+BIG_JOBS = {"upload", "download", "scratch_copy", "cleanup_check", "cleanup_delete"}
+RESUMABLE = {"upload", "download", "scratch_copy"}

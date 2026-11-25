@@ -1,0 +1,245 @@
+import json
+import os
+import time
+
+import pytest
+from fake_mango import FakeMango, Obj
+
+from mango_sync import worker
+from mango_sync.core import config, jobs
+from mango_sync.core.config import Folder, Settings
+from mango_sync.core.connection import LoginRequired
+
+C = "/gbiomed/home/LAB/Data/raw/TDMS"
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    mango, events, trashed = FakeMango(), [], []
+    (tmp_path / "TDMS").mkdir()
+    (tmp_path / "scratch" / "raw_data").mkdir(parents=True)
+    s = Settings(user_name="u0", server_root="/gbiomed/home/LAB/Data",
+                 folders=[Folder(str(tmp_path / "TDMS"), C)],
+                 scratch_root=str(tmp_path / "scratch"),
+                 download_target=str(tmp_path / "dl"), download_types=["TDMS"])
+
+    def index(conn, coll):
+        return {p[len(coll) + 1:]: [jobs.Replica(len(o.data), o.checksum,
+                                                 o.status == "1", None)]
+                for p, o in mango.objects.items() if p.startswith(coll + "/")}
+    monkeypatch.setattr(jobs, "server_index", index)
+    monkeypatch.setattr(jobs, "is_fixed_drive", lambda p: True)
+
+    def run(kind, **params):
+        events.clear()
+        ctx = jobs.Context(s, lambda t, **f: events.append({"type": t, **f}),
+                           mango.opener, retry_wait=0)
+        if kind == "cleanup_delete":
+            params["trash"] = lambda p: (trashed.append(p), os.remove(p))
+        jobs.JOBS[kind](ctx, **params)
+        return {os.path.basename(e["path"]): e for e in events if e["type"] == "result"}
+    run.mango, run.events, run.trashed, run.settings = mango, events, trashed, s
+    return run
+
+
+def st(res):
+    return {k: v["status"] for k, v in res.items()}
+
+
+def test_upload_new_identical_conflict_busy(env, old_file, tmp_path):
+    for n in "abc":
+        old_file(f"TDMS/261101_X/{n}.bin", n.encode())
+    old_file("TDMS/Thumbs.db")
+    (tmp_path / "TDMS" / "live.bin").write_bytes(b"recording")
+    env.mango.objects[C + "/261101_X/b.bin"] = Obj(b"b")
+    env.mango.objects[C + "/261101_X/c.bin"] = Obj(b"z")
+    preview = st(env("upload", preview=True))
+    assert preview == {"a.bin": "new", "b.bin": "present", "c.bin": "present",
+                       "live.bin": "busy"}
+    res = env("upload")
+    assert st(res) == {"a.bin": "uploaded", "b.bin": "identical", "c.bin": "conflict",
+                       "live.bin": "busy"}
+    assert env.mango.objects[C + "/261101_X/c.bin"].data == b"z"
+    assert C + "/Thumbs.db" not in env.mango.objects
+    c = res["c.bin"]
+    env("upload", replace=[[c["path"], c["remote"]]])
+    assert env.mango.objects[C + "/261101_X/c.bin"].data == b"c"
+    assert env.mango.trash[C + "/261101_X/c.bin"].data == b"z"
+
+
+def test_one_bad_file_does_not_stop_the_rest(env, old_file):
+    old_file("TDMS/a.bin")
+    old_file("TDMS/b.bin")
+    real = env.mango.open
+
+    def broken(path, mode, **k):
+        if "/a.bin" in path:
+            raise PermissionError("no")
+        return real(path, mode, **k)
+    env.mango.open = broken
+    assert st(env("upload")) == {"a.bin": "error", "b.bin": "uploaded"}
+
+
+class Out:
+    def __init__(self):
+        self.lines = []
+
+    def write(self, x):
+        self.lines.append(json.loads(x))
+
+    def flush(self):
+        pass
+
+
+def test_expired_login_stops_and_stays_resumable(env, old_file):
+    old_file("TDMS/a.bin")
+
+    def opener(timeout):
+        raise LoginRequired("expired")
+    # server_index is faked, so the login is first needed for the upload itself
+    code = worker.run({"kind": "upload", "params": {}}, Out(), env.settings, opener)
+    assert code == worker.EXIT_LOGIN and worker.read_unfinished()["kind"] == "upload"
+    code = worker.run({"kind": "upload", "params": {}}, Out(), env.settings,
+                      env.mango.opener)
+    assert code == worker.EXIT_OK and worker.read_unfinished() is None
+    assert len(os.listdir(worker.history_dir())) >= 1
+
+
+def test_download(env, tmp_path):
+    env.mango.objects[C + "/261101_X/a.bin"] = Obj(b"abc")
+    env.mango.objects[C + "/261101_X/sub/b.bin"] = Obj(b"b")
+    env.mango.objects[C + "/261101_X/..\\evil"] = Obj(b"b")
+    res = env("download", sessions=["261101_X", "999999_Y"])
+    assert (tmp_path / "dl/TDMS/261101_X/sub/b.bin").read_bytes() == b"b"
+    assert res["999999_Y"]["status"] == "missing"
+    statuses = [e["status"] for e in env.events if e["type"] == "result"]
+    assert statuses.count("error") == 1
+    (tmp_path / "dl/TDMS/261101_X/a.bin").write_bytes(b"xyz")
+    res = env("download", sessions=["261101_X"])
+    assert res["a.bin"]["status"] == "conflict"
+    assert (tmp_path / "dl/TDMS/261101_X/a.bin").read_bytes() == b"xyz"
+    env("download", sessions=["261101_X"], replace=[res["a.bin"]["path"]])
+    assert (tmp_path / "dl/TDMS/261101_X/a.bin").read_bytes() == b"abc"
+
+
+def test_scratch_copy_needs_no_login(env, old_file):
+    def opener(timeout):
+        raise AssertionError("connected to ManGO")
+    env.mango.opener = opener
+    old_file("TDMS/261101_X/a.bin")
+    old_file("TDMS/261102_X/b.bin")
+    assert st(env("scratch_copy", days=["261101"])) == {"a.bin": "copied"}
+    assert st(env("scratch_copy", days=["261101"])) == {"a.bin": "identical"}
+    assert sorted(jobs.local_days(env.settings)) == ["261101", "261102"]
+
+
+def units(env, where="local"):
+    env("cleanup_check", where=where)
+    return {u["name"]: u for e in env.events if e["type"] == "units" for u in e["units"]}
+
+
+def test_cleanup_check_and_delete(env, old_file, tmp_path):
+    for u in ("ok", "half", "none", "diff"):
+        old_file(f"TDMS/{u}/1.bin", b"1")
+        old_file(f"TDMS/{u}/2.bin", b"2")
+    for p, d in (("ok/1", b"1"), ("ok/2", b"2"), ("half/1", b"1"), ("diff/1", b"1"),
+                 ("diff/2", b"X")):
+        env.mango.objects[f"{C}/{p}.bin"] = Obj(d)
+    got = {k: v["status"] for k, v in units(env).items()}
+    assert got == {"ok": "safe", "half": "incomplete", "none": "not uploaded",
+                   "diff": "differs"}
+    paths = [str(tmp_path / "TDMS" / u) for u in got]
+    res = st(env("cleanup_delete", where="local", paths=paths))
+    assert res == {"ok": "recycled", "half": "kept", "none": "kept", "diff": "kept"}
+    assert sorted(os.listdir(tmp_path / "TDMS")) == ["diff", "half", "none"]
+    assert len(env.trashed) == 2
+
+
+def test_stale_registered_checksum_cannot_cause_a_deletion(env, old_file):
+    """Measured on iRODS: damage on the server's disk keeps the old checksum."""
+    f = old_file("TDMS/ok/1.bin", b"12345678")
+    o = env.mango.objects[f"{C}/ok/1.bin"] = Obj(b"12345678")
+    env.mango.chksum(f"{C}/ok/1.bin")
+    o.data[:] = b"12340000"
+    assert units(env)["ok"]["status"] == "safe"          # the quick check trusts it ...
+    res = env("cleanup_delete", where="local", paths=[str(f.parent)])
+    assert res["ok"]["status"] == "kept" and f.exists()  # ... deleting does not
+
+
+def test_stale_replica_is_never_safe(env, old_file):
+    f = old_file("TDMS/ok/1.bin", b"1")
+    env.mango.objects[f"{C}/ok/1.bin"] = Obj(b"1")
+    env.mango.objects[f"{C}/ok/1.bin"].status = "0"
+    assert units(env)["ok"]["status"] == "incomplete"
+    res = env("cleanup_delete", where="local", paths=[str(f.parent)])
+    assert st(res) == {"ok": "kept"}
+
+
+def test_delete_refuses_paths_outside_the_configured_folders(env, old_file, tmp_path):
+    f = old_file("elsewhere/1.bin")
+    res = env("cleanup_delete", where="local",
+              paths=[str(f.parent), str(tmp_path / "TDMS")])
+    assert {r["status"] for r in res.values()} == {"kept"} and f.exists()
+
+
+def test_permanent_delete_needs_the_word(env, old_file, monkeypatch):
+    monkeypatch.setattr(jobs, "is_fixed_drive", lambda p: False)
+    f = old_file("TDMS/ok/1.bin", b"1")
+    env.mango.objects[f"{C}/ok/1.bin"] = Obj(b"1")
+    with pytest.raises(PermissionError):
+        env("cleanup_delete", where="local", paths=[str(f.parent)])
+    assert f.exists()
+    env("cleanup_delete", where="local", paths=[str(f.parent)], confirm="DELETE")
+    assert not f.parent.exists()
+
+
+def test_file_arriving_during_the_check_keeps_the_unit(env, old_file):
+    f = old_file("TDMS/ok/1.bin", b"1")
+    env.mango.objects[f"{C}/ok/1.bin"] = Obj(b"1")
+    real = env.mango.chksum
+
+    def late(path, **o):
+        old_file("TDMS/ok/new.bin", b"n")
+        return real(path, **o)
+    env.mango.chksum = late
+    res = env("cleanup_delete", where="local", paths=[str(f.parent)])
+    assert st(res) == {"ok": "kept"} and f.exists()
+
+
+def test_recently_changed_is_not_deleted(env, old_file):
+    f = old_file("TDMS/ok/1.bin", b"1")
+    env.mango.objects[f"{C}/ok/1.bin"] = Obj(b"1")
+    os.utime(f, (time.time(), time.time()))
+    assert units(env)["ok"]["status"] == "busy"
+    res = env("cleanup_delete", where="local", paths=[str(f.parent)])
+    assert st(res) == {"ok": "kept"}
+
+
+def test_csv(tmp_path):
+    p = tmp_path / "e.csv"
+    p.write_text("date,animal_name\n261101,X1\n261101,X1\n,X2\n261102,X3\n", "utf-8-sig")
+    assert jobs.read_sessions(p) == ["261101_X1", "261102_X3"]
+    p.write_text("a,b\n1,2\n")
+    with pytest.raises(ValueError):
+        jobs.read_sessions(p)
+
+
+def test_settings_round_trip_and_problems(tmp_path):
+    s = Settings(user_name="u1", scratch_root="", folders=[
+        Folder(str(tmp_path), "/gbiomed/x"), Folder(str(tmp_path / "in"), "/gbiomed/x"),
+        Folder("Q:/nope", "/other/y")])
+    config.save(s)
+    assert config.load() == s
+    text = " ".join(t for _, t in config.problems(s))
+    assert "both go to" in text and "uploaded twice" in text and "does not start" in text
+    config.export_to(s, str(tmp_path / "x.json"))
+    assert "u1" not in (tmp_path / "x.json").read_text()
+    with open(config.settings_path(), "w") as fh:
+        fh.write("{broken")
+    assert config.load() is None
+
+
+def test_one_job_at_a_time():
+    with worker.Lock():
+        with pytest.raises(worker.Busy):
+            worker.Lock().__enter__()

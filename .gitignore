@@ -1,0 +1,14 @@
+# Original scripts, step notes and session lists: kept on this PC, never published
+/*.py
+/*_steps.txt
+/requirements.txt
+/csv/
+/scratch_check_logs/
+
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+.pytest_cache/
+build/
+dist/
