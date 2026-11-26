@@ -18,7 +18,7 @@ from .pages import (
     CleanupPage, DownloadPage, HistoryPage, SettingsPage, UploadPage,
 )
 from .runner import Job, PortCheck, Queue, python_exe
-from .widgets import ACCESS_URL, LoginPanel, button, label, light_look, set_look
+from .widgets import ACCESS_URL, LoginPanel, button, label, light_look, plural, set_look
 from .wizard import SetupWizard
 
 PAGE_OF = {"upload": 0, "download": 1, "scratch_copy": 1, "cleanup_check": 2,
@@ -266,11 +266,24 @@ class MainWindow(QMainWindow):
         self.update_unfinished()
 
     def closeEvent(self, e):
-        if self.queue.current and self.queue.current.remote and not self.queue.waiting:
+        cur = self.queue.current
+        if cur and cur.remote and (cur.remote_id is None or self.queue.waiting):
+            # not started on hlsort yet, or more waiting here: say what closing does
+            text = ("The job is still being started on hlsort; if you close now it may not "
+                    "start." if cur.remote_id is None else
+                    "The job on hlsort keeps running, but "
+                    f"{plural(len(self.queue.waiting), 'transfer', 'transfers')} waiting here "
+                    "will not start.")
+            if QMessageBox.question(self, "ManGO Sync", text + "\n\nClose anyway?") \
+                    != QMessageBox.Yes:
+                e.ignore()
+                return
+            self.queue.waiting.clear()
+        if cur and cur.remote:
             # runs on hlsort: it carries on there; only stop showing it
-            self.queue.current.detach()
-            self.queue.current.process.waitForFinished(3000)
-        elif self.queue.current:
+            cur.detach()
+            cur.process.waitForFinished(3000)
+        elif cur:
             box = QMessageBox(QMessageBox.Question, "ManGO Sync", "A transfer is running. "
                               "Stop it now? You can continue it later.", parent=self)
             stop = box.addButton("Stop and close", QMessageBox.AcceptRole)

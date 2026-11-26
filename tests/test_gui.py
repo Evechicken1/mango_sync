@@ -171,3 +171,38 @@ def test_without_types_in_the_settings_all_but_ephys_are_ticked(app, tmp_path):
     d = next(p for p in w.pages if isinstance(p, DownloadPage))
     d._set_found({"261101_XT040": ["TDMS", "FLIR"], "261101_XT040_g0": ["ephys"]})
     assert {t: b.isChecked() for t, b in d.type_boxes.items()} ==         {"ephys": False, "FLIR": True, "TDMS": True}
+
+
+def test_closing_the_window_leaves_a_job_on_hlsort_running(app, tmp_path, monkeypatch):
+    from mango_sync.core.config import Settings
+    from mango_sync.gui import app as appmod
+    from mango_sync.gui.app import MainWindow
+
+    class FakeJob:
+        remote, remote_id = True, "20261126_150000_abcdef"
+
+        def __init__(self):
+            self.calls = []
+            self.process = type("P", (), {"waitForFinished": lambda self, ms: True})()
+
+        def detach(self):
+            self.calls.append("detach")
+
+        def stop(self):
+            self.calls.append("stop")
+
+    w = MainWindow(Settings(user_name="u0", scratch_root=str(tmp_path)))
+    job = FakeJob()
+    w.queue.current = job
+    w.close()
+    assert job.calls == ["detach"]                   # followed no more, never stopped
+
+    asked = []
+    monkeypatch.setattr(appmod.QMessageBox, "question",
+                        lambda *a: (asked.append(a[2]), appmod.QMessageBox.Yes)[1])
+    w2 = MainWindow(Settings(user_name="u0", scratch_root=str(tmp_path)))
+    job2 = FakeJob()
+    w2.queue.current, w2.queue.waiting = job2, [object()]
+    w2.close()
+    assert job2.calls == ["detach"] and "keeps running" in asked[0]
+    assert w2.queue.waiting == []
