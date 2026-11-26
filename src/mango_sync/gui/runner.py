@@ -18,10 +18,15 @@ class Job(QObject):
     event = Signal(dict)
     finished = Signal(int)
 
-    def __init__(self, kind, params=None, settings=None, parent=None):
+    def __init__(self, kind, params=None, settings=None, parent=None, remote=False,
+                 attach=None):
+        """remote: run on hlsort instead of this PC. attach: the id of a run that is
+        already going on hlsort, to follow instead of starting one."""
         super().__init__(parent)
         self.kind, self.params, self.settings = kind, params or {}, settings
+        self.remote, self.remote_id = remote or attach is not None, attach
         self.stopped, self.failure, self._buffer = False, None, b""
+        self.detached = False       # lost the line to hlsort; the job runs on there
         self.process = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("PYTHONIOENCODING", "utf-8")
@@ -35,11 +40,25 @@ class Job(QObject):
         job = {"kind": self.kind, "params": self.params}
         if self.settings is not None:
             job["settings"] = self.settings.to_dict()
-        self.process.start(python_exe(), ["-m", "mango_sync.worker"])
+        if self.remote_id:
+            args = ["-m", "mango_sync.remote_client", "attach", self.remote_id]
+        elif self.remote:
+            args = ["-m", "mango_sync.remote_client"]
+        else:
+            args = ["-m", "mango_sync.worker"]
+        self.process.start(python_exe(), args)
         self.process.write((json.dumps(job) + "\n").encode("utf-8"))
 
     def stop(self):
         self.stopped = True
+        if self.remote and self.remote_id:
+            # the job runs on hlsort: end it there, then stop following it
+            QProcess.startDetached(python_exe(), ["-m", "mango_sync.remote_client", "stop",
+                                                  self.remote_id])
+        self.process.kill()
+
+    def detach(self):
+        """Stop following a job on hlsort; it keeps running there."""
         self.process.kill()
 
     @property
@@ -56,6 +75,9 @@ class Job(QObject):
                 continue
             if event["type"] == "failed":
                 self.failure = event
+                self.detached = event.get("code") == "detached"
+            elif event["type"] == "remote":
+                self.remote_id = event["id"]
             self.event.emit(event)
 
     def _finished(self, code, _status):

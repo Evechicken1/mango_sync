@@ -32,6 +32,18 @@ Upload (source `scratch`) and Clean up (where `scratch`) share one mapping,
 `<scratch>/preprocessed_data/<x>` <-> `<server root>/preprocessed/<x>`. Change it in one
 place only, or Clean up would look for uploads where Upload did not put them.
 
+## Jobs on hlsort
+
+`remote_client.py` (this PC) and `remote.py` (hlsort) let a job run on the sorting
+machine. The window starts `remote_client` like the worker (job JSON on stdin, events on
+stdout). It copies the package (without `gui/`) to `~/mango_sync_app/src` when its hash
+differs, translates scratch paths (`Y:\...` <-> `/mnt/haesler_scratch/...`) and runs
+`remote start` over SSH. That starts a detached runner (new session, survives SSH and
+the window) which writes worker events to `~/.local/state/mango-sync/remote/<id>/
+events.jsonl`; `remote follow <id> <n>` streams them from line n. On a dropped line the
+client reconnects with the count it has; Stop runs `remote stop <id>`. One job at a time
+on hlsort (the worker's lock there). Only paths on the scratch drive can go there.
+
 ## Network drops
 
 `core/transfer.py` writes 4 MB blocks on one stream and records how far the server

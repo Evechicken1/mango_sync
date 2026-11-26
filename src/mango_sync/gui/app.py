@@ -1,5 +1,6 @@
 """Main window."""
 
+import json
 import os
 import sys
 
@@ -12,14 +13,17 @@ from PySide6.QtWidgets import (
 
 from .. import worker
 from ..core import config
+from .pages import job_title
 from .pages import (
-    CleanupPage, DownloadPage, HistoryPage, ScratchPage, SettingsPage, UploadPage,
+    CleanupPage, DownloadPage, HistoryPage, SettingsPage, UploadPage,
 )
 from .runner import Job, PortCheck, Queue, python_exe
 from .widgets import ACCESS_URL, LoginPanel, button, label, light_look, set_look
 from .wizard import SetupWizard
 
-PAGE_OF = {"upload": 0, "download": 1, "scratch_copy": 2}
+PAGE_OF = {"upload": 0, "download": 1, "scratch_copy": 1, "cleanup_check": 2,
+           "cleanup_delete": 2}
+SETTINGS_PAGE = 4
 
 
 def repo_dir():
@@ -34,15 +38,14 @@ class MainWindow(QMainWindow):
         self.settings, self.queue = settings, Queue(self)
         self.setWindowTitle("ManGO Sync")
         self.resize(1120, 760)
-        self.pages = [UploadPage(self), DownloadPage(self), ScratchPage(self),
-                      CleanupPage(self), HistoryPage(self), SettingsPage(self)]
+        self.pages = [UploadPage(self), DownloadPage(self), CleanupPage(self),
+                      HistoryPage(self), SettingsPage(self)]
         self.stack = QStackedWidget()
         for p in self.pages:
             self.stack.addWidget(p)
         self.nav = QListWidget()
         self.nav.setObjectName("nav")
-        self.nav.addItems(["Upload", "Download", "Scratch copy", "Clean up", "History",
-                           "Settings"])
+        self.nav.addItems(["Upload", "Download", "Clean up", "History", "Settings"])
         self.nav.currentRowChanged.connect(self._go)
 
         self.net, self.login = label("", "small"), label("", "small")
@@ -73,6 +76,17 @@ class MainWindow(QMainWindow):
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
         rv.addWidget(self.resume_bar)
+        # jobs that run on hlsort, also when this window was closed in between
+        self.remote_bar = QFrame()
+        self.remote_bar.setObjectName("card")
+        self.remote_text = label("", "warn", False)
+        self.remote_btn = button("Show", self._show_remote, "primary")
+        qb = QHBoxLayout(self.remote_bar)
+        qb.addWidget(self.remote_text, 1)
+        qb.addWidget(self.remote_btn)
+        self.remote_bar.hide()
+        self.remote_runs, self.remote_lister = [], None
+        rv.addWidget(self.remote_bar)
         rv.addWidget(self.stack, 1)
 
         body = QWidget()
@@ -97,6 +111,55 @@ class MainWindow(QMainWindow):
     def begin_checks(self):
         self.timer.start(60_000)
         self.check_network()
+        self.look_for_remote_runs()
+
+    # --- jobs on hlsort -------------------------------------------------------
+    def look_for_remote_runs(self):
+        """Ask hlsort (in the background) for jobs that are going there."""
+        s = self.settings
+        if not (s.remote_host and s.remote_used) or self.remote_lister is not None:
+            return
+        self.remote_lister = QProcess(self)
+        self.remote_lister.finished.connect(self._remote_listed)
+        self.remote_lister.start(python_exe(), ["-m", "mango_sync.remote_client", "list"])
+
+    def _remote_listed(self, *_):
+        out = bytes(self.remote_lister.readAllStandardOutput()).decode("utf-8", "replace")
+        self.remote_lister.deleteLater()
+        self.remote_lister = None
+        runs = []
+        for line in out.splitlines():
+            try:
+                runs = json.loads(line).get("runs", runs)
+            except (ValueError, AttributeError):
+                pass
+        shown = {j.remote_id for j in [self.queue.current, *self.queue.waiting]
+                 if j is not None and j.remote}
+        self.remote_runs = [r for r in runs if r["state"] == "running"
+                            and r["id"] not in shown and r.get("kind") in PAGE_OF]
+        self._remote_bar()
+
+    def _remote_bar(self):
+        if not self.remote_runs:
+            self.remote_bar.hide()
+            return
+        r = self.remote_runs[0]
+        when = f"{r['id'][9:11]}:{r['id'][11:13]}"
+        what = job_title(r["kind"], r.get("params") or {}).split(" · ")[0]
+        origin = r.get("origin", "").split("@")[-1]
+        more = f" (and {len(self.remote_runs) - 1} more)" if len(self.remote_runs) > 1 else ""
+        self.remote_text.setText(f"Running on hlsort since {when}: {what}"
+                                 + (f", started from {origin}" if origin else "") + more + ".")
+        self.remote_bar.show()
+
+    def _show_remote(self):
+        if not self.remote_runs:
+            return
+        run = self.remote_runs.pop(0)
+        i = PAGE_OF[run["kind"]]
+        self.nav.setCurrentRow(i)
+        self.pages[i].attach(run)
+        self._remote_bar()
 
     # --- navigation -------------------------------------------------------
     def _go(self, i):
@@ -193,6 +256,8 @@ class MainWindow(QMainWindow):
         if job:
             i = PAGE_OF[job["kind"]]
             self.nav.setCurrentRow(i)
+            if job["kind"] in ("download", "scratch_copy"):
+                self.pages[i].set_mode("mango" if job["kind"] == "download" else "local")
             self.pages[i].last = job["params"]
             self.pages[i].launch(job["kind"], job["params"])
 
@@ -201,7 +266,11 @@ class MainWindow(QMainWindow):
         self.update_unfinished()
 
     def closeEvent(self, e):
-        if self.queue.current:
+        if self.queue.current and self.queue.current.remote and not self.queue.waiting:
+            # runs on hlsort: it carries on there; only stop showing it
+            self.queue.current.detach()
+            self.queue.current.process.waitForFinished(3000)
+        elif self.queue.current:
             box = QMessageBox(QMessageBox.Question, "ManGO Sync", "A transfer is running. "
                               "Stop it now? You can continue it later.", parent=self)
             stop = box.addButton("Stop and close", QMessageBox.AcceptRole)
@@ -220,7 +289,7 @@ class MainWindow(QMainWindow):
 
     # --- update -------------------------------------------------------------
     def update_app(self):
-        page = self.pages[5]
+        page = self.pages[SETTINGS_PAGE]
         root = repo_dir()
         if self.queue.current:
             set_look(page.update_note, "warn", "Wait until the transfer is finished.")

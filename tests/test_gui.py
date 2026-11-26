@@ -70,3 +70,52 @@ def test_titles():
     assert job_title("upload", {"replace": [[1, 2]]}) == "Replacing 1 file on ManGO"
     assert "nothing is deleted" in job_title("cleanup_check", {"where": "scratch"})
     assert job_title("cleanup_delete", {"paths": ["a", "b"]}) == "Deleting 2 sessions"
+
+
+def test_window_download_page_modes_ticking_and_hlsort_option(app, tmp_path, old_file):
+    from mango_sync.core.config import Folder, Settings
+    from mango_sync.gui.app import MainWindow
+    from mango_sync.gui.pages import CleanupPage, DownloadPage, UploadPage
+    for name in ("261101_XT040", "261101_XT041", "261102_XT040"):
+        old_file(f"pc/TDMS/{name}/a.bin")
+    (tmp_path / "scr" / "raw_data").mkdir(parents=True)
+    s = Settings(user_name="u0", folders=[Folder(str(tmp_path / "pc/TDMS"),
+                                                 "/gbiomed/home/HAESLER/Data/raw/TDMS")],
+                 scratch_root=str(tmp_path / "scr"),
+                 download_target=str(tmp_path / "scr" / "raw_data"))
+    w = MainWindow(s)
+    assert [w.nav.item(i).text() for i in range(w.nav.count())] == \
+        ["Upload", "Download", "Clean up", "History", "Settings"]
+    d = next(p for p in w.pages if isinstance(p, DownloadPage))
+    d.refresh()
+    assert d.kind == "download" and d.start_btn.text() == "Download"
+    assert d.on_hlsort.isEnabled()                  # target is on the scratch drive
+    d.target.set(str(tmp_path / "elsewhere"))
+    assert not d.on_hlsort.isEnabled()
+    d.target.set("")
+    assert not d.on_hlsort.isEnabled()
+    d.target.set(str(tmp_path / "elsewhere"))
+    d.set_mode("local")
+    assert d.kind == "scratch_copy" and d.start_btn.text() == "Copy"
+    assert d.target.text() == s.scratch_raw or d.target.text() == str(tmp_path / "elsewhere")
+    assert not d.on_hlsort.isEnabled()              # copying from this PC runs here
+    names = sorted(i.data(0x0100) for i in d._items())
+    assert names == ["261101_XT040", "261101_XT041", "261102_XT040"]
+    d._tick_group(d.animal, "animal", d.animal.findData("XT040"))
+    assert sorted(d.chosen()) == ["261101_XT040", "261102_XT040"]
+    d._tick(False)
+    d._tick_group(d.day, "day", d.day.findData("261101"))
+    assert sorted(d.chosen()) == ["261101_XT040", "261101_XT041"]
+    assert d.params()["sessions"] == d.chosen()
+
+    u = next(p for p in w.pages if isinstance(p, UploadPage))
+    u.refresh()
+    assert not u.on_hlsort.isEnabled()
+    u.source.setCurrentIndex(u.source.findData("scratch"))
+    assert u.on_hlsort.isEnabled()
+    c = next(p for p in w.pages if isinstance(p, CleanupPage))
+    c.where.setCurrentIndex(c.where.findData("scratch"))
+    assert c.on_hlsort.isEnabled()
+    s.remote_host = ""
+    c.update_hlsort()
+    assert c.on_hlsort.isHidden()

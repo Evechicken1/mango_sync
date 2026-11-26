@@ -38,8 +38,7 @@ They work separately; use only what you need.
 | Page | What it does | Needs ManGO login |
 |---|---|---|
 | Upload | Sends new files from this PC or the scratch drive and checks each one | yes |
-| Download | Gets sessions you tick, or those in an `exp_info` CSV | yes |
-| Scratch copy | Copies recording days to the scratch drive | no |
+| Download | Gets sessions from ManGO, or copies them from this PC to the scratch drive; tick them one by one, per animal, per day, or from an `exp_info` CSV | from ManGO: yes |
 | Clean up | Deletes what is safely on ManGO, from this PC or from scratch | yes |
 
 **Preview** shows what would happen and changes nothing.
@@ -49,7 +48,16 @@ send. `raw_data\<folder>` goes to `raw/<folder>` on ManGO and `preprocessed_data
 to `preprocessed/<folder>`, the same places Clean up checks. Nothing is ticked at first,
 because the scratch drive is shared: use **Preview** to see what would be sent.
 
-Make the scratch copy before you clean up: once a session is deleted from this PC, it can
+**Run on hlsort:** jobs on the scratch drive (upload from it, download to it, clean it up)
+can run on the lab's sorting machine instead of this PC. Tick *Run on hlsort*: the data then
+goes between the scratch drive and ManGO without passing through this PC, and the job keeps
+running when you close the window or the laptop. When you open ManGO Sync again, a bar shows
+the jobs running there; *Show* follows one again. The first time, the app sets itself up on
+hlsort (`~/mango_sync_app`, Python environment `mango-sync`); after that it copies itself there
+whenever this PC has a newer version. It needs SSH access to `hlsort` with a key (no
+password prompt), and a ManGO login on hlsort itself.
+
+Make the copy to the scratch drive (Download, *From: This PC*) before you clean up: once a session is deleted from this PC, it can
 only come from ManGO.
 
 ## What you can count on

@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from .. import __version__, worker
+from .. import __version__, remote_client, worker
 from ..core import config, jobs
 from .runner import Job
 from .widgets import (
@@ -21,9 +21,13 @@ from .widgets import (
 )
 
 
-def job_title(kind, params):
+def job_title(kind, params, remote=False):
     """What a run does, in words, for above its progress bars."""
-    p = params or {}
+    title = _title(kind, params or {})
+    return f"{title} · on hlsort" if remote and title else title
+
+
+def _title(kind, p):
     n = len(p.get("replace") or [])
     if kind == "upload":
         if n:
@@ -42,7 +46,9 @@ def job_title(kind, params):
         if n:
             return f"Replacing {plural(n, 'file', 'files')} on the scratch drive"
         if p.get("preview"):
-            return "Preview of the copy to the scratch drive · nothing is copied"
+            return "Preview of the copy from this PC · nothing is copied"
+        if p.get("sessions"):
+            return f"Copying {plural(len(p['sessions']), 'session', 'sessions')} from this PC"
         return f"Copying {plural(len(p.get('days', [])), 'day', 'days')} to the scratch drive"
     if kind == "cleanup_check":
         where = "the scratch drive" if p.get("where") == "scratch" else "this PC"
@@ -75,16 +81,23 @@ class JobPage(Page):
     """A page with Preview / Start / Stop, progress and results."""
 
     start_text, there = "Start", "ManGO"
+    hlsort = False          # this page can run its job on hlsort
 
     def __init__(self, win, title, hint):
         super().__init__(win, title, hint)
-        self.job = None
+        self.job, self.last_remote = None, False
         self.controls = QVBoxLayout()
         self.v.addLayout(self.controls)
         self.preview_btn = button("Preview", lambda: self.begin(True))
         self.start_btn = button(self.start_text, lambda: self.begin(False), "primary")
         self.stop_btn = button("Stop", self.stop)
-        self.v.addLayout(row(self.preview_btn, self.start_btn, self.stop_btn, stretch=True))
+        self.on_hlsort = QCheckBox("Run on hlsort")
+        self.on_hlsort.setToolTip("The job runs on the lab's sorting machine: the data does not "
+                                  "pass through this PC, and it keeps running when this PC is "
+                                  "off. Reopen ManGO Sync to see it again.")
+        self.on_hlsort.setVisible(False)
+        self.v.addLayout(row(self.preview_btn, self.start_btn, self.stop_btn, self.on_hlsort,
+                             stretch=True))
         self.progress = Progress()
         self.v.addWidget(self.progress)
         self.results = Results(self.there)
@@ -98,23 +111,52 @@ class JobPage(Page):
         """Parameters for the job, or None when something must be chosen first."""
         return {}
 
+    def remote_ok(self):
+        """'' if this job can run on hlsort now, else why not."""
+        return "This job cannot run on hlsort."
+
+    def update_hlsort(self):
+        """Show the option where it applies; enable it where the job can run there."""
+        if not (self.hlsort and self.s.remote_host):
+            self.on_hlsort.setVisible(False)
+            return
+        why = self.remote_ok()
+        self.on_hlsort.setVisible(True)
+        self.on_hlsort.setEnabled(not why)
+        if why:
+            self.on_hlsort.setChecked(False)
+        self.on_hlsort.setToolTip(why or "The job runs on the lab's sorting machine: the data "
+                                  "does not pass through this PC, and it keeps running when "
+                                  "this PC is off. Reopen ManGO Sync to see it again.")
+
     def begin(self, preview):
         p = self.params()
         if p is not None:
-            self.launch(self.kind, dict(p, preview=preview))
+            remote = not self.on_hlsort.isHidden() and self.on_hlsort.isChecked()
+            self.launch(self.kind, dict(p, preview=preview), remote)
 
-    def launch(self, kind, params):
+    def launch(self, kind, params, remote=False, attach=None):
         if self.job is not None:
             return
         self.results.clear()
-        self.job = Job(kind, params, self.s, self)
+        self.last_remote = remote or attach is not None
+        if self.last_remote and not self.s.remote_used:
+            self.s.remote_used = True       # from now on, look for runs there at start
+            config.save(self.s)
+        self.job = Job(kind, params, self.s, self, remote=remote, attach=attach)
         self.job.event.connect(self.on_event)
         self.job.finished.connect(self.on_finished)
-        self.progress.begin("Starting" if self.win.queue.current is None
+        self.progress.begin("Connecting to hlsort" if self.last_remote and
+                            self.win.queue.current is None else
+                            "Starting" if self.win.queue.current is None
                             else "Waiting for the other transfer to finish",
-                            job_title(kind, params))
+                            job_title(kind, params, self.last_remote))
         self.win.queue.add(self.job)
         self.buttons()
+
+    def attach(self, run):
+        """Show a run that is going on hlsort (started from here or elsewhere)."""
+        self.launch(run["kind"], run.get("params") or {}, attach=run["id"])
 
     def buttons(self):
         busy = self.job is not None
@@ -163,6 +205,14 @@ class JobPage(Page):
         self.buttons()
         if job.stopped:
             self.progress.end("warn", "Stopped. Start again to continue where it stopped.")
+        elif job.remote and code == worker.EXIT_LOGIN:
+            self.progress.end("warn", "hlsort is not logged in to ManGO (a login lasts about "
+                              "a week). Log in there once: ssh hlsort, then "
+                              "~/micromamba/envs/mango-sync/bin/mango_auth <u-number> gbiomed. "
+                              "Then start again.")
+        elif job.detached:
+            self.progress.end("warn", "No longer shown here, but the job keeps running on "
+                              "hlsort. Reopen ManGO Sync to see it again.")
         elif code == worker.EXIT_LOGIN:
             self.progress.end("warn", "Paused: log in to ManGO to continue.")
             self.win.ask_login(lambda: self.launch(job.kind, job.params))
@@ -178,6 +228,7 @@ class JobPage(Page):
 
 class UploadPage(JobPage):
     kind, start_text = "upload", "Upload"
+    hlsort = True
 
     def __init__(self, win):
         super().__init__(win, "Upload", "Sends new files to ManGO and checks each one. Files "
@@ -222,6 +273,10 @@ class UploadPage(JobPage):
                 "No folders in raw_data or preprocessed_data on the scratch drive.")
         self.empty.setText(problem)
         self.empty.setVisible(bool(problem))
+        self.update_hlsort()
+
+    def remote_ok(self):
+        return "" if self.source.currentData() == "scratch" else             "Only uploads from the scratch drive can run on hlsort."
 
     def _boxes(self):
         return [self.boxes.itemAt(i).widget() for i in range(self.boxes.count())]
@@ -233,19 +288,34 @@ class UploadPage(JobPage):
             return None
         return {"folders": chosen, "source": self.source.currentData()}
 
+    def attach(self, run):
+        if (run.get("params") or {}).get("source") == "scratch":
+            self.source.setCurrentIndex(self.source.findData("scratch"))
+        super().attach(run)
+
     def replace(self, chosen):
-        self.launch("upload", {"replace": [[c["path"], c["remote"]] for c in chosen]})
+        self.launch("upload", {"replace": [[c["path"], c["remote"]] for c in chosen]},
+                    self.last_remote)
 
 
 class DownloadPage(JobPage):
+    """Gets sessions from ManGO, or copies them from this PC (to the scratch drive)."""
+
     kind, start_text, there = "download", "Download", "this PC"
+    hlsort = True
 
     def __init__(self, win):
-        super().__init__(win, "Download", "Gets sessions from ManGO. Pick them from the list, "
-                         "or load an exp_info CSV to tick its sessions.")
+        super().__init__(win, "Download", "Gets sessions from ManGO, or copies them from this "
+                         "PC to the scratch drive. Tick them in the list, by animal or day, "
+                         "or from an exp_info CSV.")
+        self.source = QComboBox()
+        self.source.addItem("ManGO", "mango")
+        self.source.addItem("This PC (copy to the scratch drive)", "local")
+        self.source.currentIndexChanged.connect(lambda _: self._mode())
         self.target = PathEdit()
-        self.controls.addLayout(row(label("Save in", wrap=False), self.target))
-        self.types = QVBoxLayout()
+        self.target.edit.textChanged.connect(lambda _: self.update_hlsort())
+        self.controls.addLayout(row(label("From", wrap=False), self.source,
+                                    label("Save in", wrap=False), self.target))
         self.find = QLineEdit()
         self.find.setPlaceholderText("Filter, for example 2611 or XT040")
         self.find.textChanged.connect(self._filter)
@@ -256,18 +326,85 @@ class DownloadPage(JobPage):
         self.list.setMaximumHeight(190)
         self.list.itemChanged.connect(lambda _: self._count())
         self.controls.addWidget(self.list)
+        self.animal = QComboBox()
+        self.day = QComboBox()
+        for box, what in ((self.animal, "animal"), (self.day, "day")):
+            box.activated.connect(lambda i, box=box, what=what: self._tick_group(box, what, i))
         self.count = label("No sessions ticked.", "small")
         self.controls.addLayout(row(
-            self.count, button("Tick all shown", lambda: self._tick(True), "link"),
+            self.count, label("Tick all of", "small", False), self.animal, self.day,
+            button("Tick all shown", lambda: self._tick(True), "link"),
             button("Untick all", lambda: self._tick(False), "link"), stretch=True))
-        self.results.conflicts.setHorizontalHeaderLabels(["", "File", "This PC", "ManGO"])
-        self.listing = None
+        self.listing, self.last = None, None
+        self._groups()
+        self._mode(first=True)
+
+    # --- mode -------------------------------------------------------------
+    def mode(self):
+        return self.source.currentData()
+
+    def set_mode(self, mode):
+        self.source.setCurrentIndex(self.source.findData(mode))
+
+    def _default_target(self, mode):
+        # downloads without a folder of their own go to the scratch drive, like copies
+        return (self.s.download_target or self.s.scratch_raw) if mode == "mango"             else self.s.scratch_raw
+
+    def _mode(self, first=False):
+        mode = self.mode()
+        other = "local" if mode == "mango" else "mango"
+        if first or not self.target.text() or os.path.normcase(self.target.text()) == \
+                os.path.normcase(self._default_target(other) or ""):
+            self.target.set(self._default_target(mode) or "")
+        self.kind = "download" if mode == "mango" else "scratch_copy"
+        self.start_btn.setText("Download" if mode == "mango" else "Copy")
+        self.load_btn.setText("Load the list from ManGO" if mode == "mango"
+                              else "Load the list from this PC")
+        self.results.there = "this PC" if mode == "mango" else "the copy"
+        self.results.conflicts.setHorizontalHeaderLabels(
+            ["", "File", "This PC", "ManGO"] if mode == "mango" else
+            ["", "File", "This PC", "Copy"])
+        if not first:
+            self.list.clear()
+            self._groups()
+            self._count()
+            if mode == "local":
+                self._load()
+        self.update_hlsort()
 
     def refresh(self):
         if not self.target.text():
-            self.target.set(self.s.download_target)
+            self.target.set(self._default_target(self.mode()) or "")
+        if self.mode() == "local" and self.listing is None:
+            self._load()
+        self.update_hlsort()
 
+    def remote_ok(self):
+        if self.mode() != "mango":
+            return "Copying from this PC runs on this PC."
+        paths = remote_client.Paths(self.s.scratch_root, self.s.remote_scratch)
+        if not self.target.text() or paths._local_rest(self.target.text()) is None:
+            return "Only downloads to the scratch drive can run on hlsort."
+        return ""
+
+    # --- the list -----------------------------------------------------------
     def _load(self):
+        if self.mode() == "local":
+            ticked = set(self.chosen())
+            self.list.clear()
+            try:
+                found = jobs.local_sessions(self.s)
+            except OSError as exc:
+                set_look(self.count, "bad", str(exc))
+                return
+            for name in sorted(found, reverse=True):
+                self._add(name, f"{name}   ({', '.join(found[name])})", name in ticked)
+            self._groups()
+            self._count()
+            if not found:
+                set_look(self.count, "warn", "No session folders found in this PC's "
+                                             "upload folders.")
+            return
         if self.listing is not None:
             return
         self.load_btn.setEnabled(False)
@@ -278,6 +415,7 @@ class DownloadPage(JobPage):
             if e["type"] == "sessions":
                 for name in sorted(e["sessions"], reverse=True):
                     self._add(name, f"{name}   ({', '.join(e['sessions'][name])})")
+                self._groups()
 
         def finished(code):
             job, self.listing = self.listing, None
@@ -306,6 +444,40 @@ class DownloadPage(JobPage):
         i.setCheckState(Qt.Checked if checked else Qt.Unchecked)
         self.list.addItem(i)
 
+    @staticmethod
+    def _parts(name):
+        """(day, animal) of a session name such as 261101_XT040."""
+        day, _, animal = name.partition("_")
+        return day, animal
+
+    def _groups(self):
+        """Fill the 'tick all of an animal / a day' choices from the list."""
+        names = [i.data(Qt.UserRole) for i in self._items()]
+        for box, what, values in (
+                (self.animal, "animal", sorted({self._parts(n)[1] for n in names} - {""})),
+                (self.day, "day", sorted({self._parts(n)[0] for n in names} - {""},
+                                         reverse=True))):
+            box.blockSignals(True)
+            box.clear()
+            box.addItem(f"an {what}…" if what == "animal" else f"a {what}…")
+            for v in values:
+                n = sum(1 for x in names
+                        if self._parts(x)[1 if what == "animal" else 0] == v)
+                box.addItem(f"{v}  ({n})", v)
+            box.setEnabled(bool(values))
+            box.blockSignals(False)
+
+    def _tick_group(self, box, what, index):
+        value = box.itemData(index)
+        box.setCurrentIndex(0)
+        if value is None:
+            return
+        part = 1 if what == "animal" else 0
+        for i in self._items():
+            if self._parts(i.data(Qt.UserRole))[part] == value:
+                i.setCheckState(Qt.Checked)
+        self._count()
+
     def _csv(self):
         path, _ = QFileDialog.getOpenFileName(self, "exp_info CSV", "", "CSV files (*.csv)")
         if not path:
@@ -317,6 +489,7 @@ class DownloadPage(JobPage):
             return
         for n in names:
             self._add(n, checked=True)
+        self._groups()
         self._count()
 
     def _filter(self, text):
@@ -336,6 +509,7 @@ class DownloadPage(JobPage):
         set_look(self.count, "small", f"{plural(n, 'session', 'sessions')} ticked." if n
                  else "No sessions ticked.")
 
+    # --- running ------------------------------------------------------------
     def params(self):
         if not self.chosen():
             self.progress.end("warn", "Tick at least one session.")
@@ -346,63 +520,21 @@ class DownloadPage(JobPage):
         self.last = {"sessions": self.chosen(), "target": self.target.text()}
         return self.last
 
+    def attach(self, run):
+        self.set_mode("mango" if run["kind"] == "download" else "local")
+        super().attach(run)
+
     def replace(self, chosen):
-        self.launch("download", dict(self.last, replace=[c["path"] for c in chosen]))
-
-
-class ScratchPage(JobPage):
-    kind, start_text, there = "scratch_copy", "Copy", "scratch"
-
-    def __init__(self, win):
-        super().__init__(win, "Scratch copy", "Copies recording days from this PC to the "
-                         "scratch drive. No ManGO login needed.")
-        self.days = QListWidget()
-        self.days.setMaximumHeight(190)
-        self.controls.addWidget(self.days)
-        self.note = label("", "small")
-        self.controls.addLayout(row(self.note, button("Refresh", self.refresh, "link"),
-                                    stretch=True))
-
-    def refresh(self):
-        ticked = set(self.chosen())
-        self.days.clear()
-        try:
-            found = jobs.local_days(self.s)
-        except OSError as exc:
-            set_look(self.note, "bad", str(exc))
-            return
-        for day in sorted(found, reverse=True):
-            names = sorted({n for _, n in found[day]})
-            i = QListWidgetItem(f"{day}   ({', '.join(names)})")
-            i.setData(Qt.UserRole, day)
-            i.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
-            i.setCheckState(Qt.Checked if day in ticked else Qt.Unchecked)
-            self.days.addItem(i)
-        target = self.s.scratch_raw
-        if not target:
-            set_look(self.note, "warn", "No scratch drive is set up on this PC.")
-        elif not os.path.isdir(target):
-            set_look(self.note, "warn", f"Not connected: {target}")
+        if self.kind == "download":
+            self.launch("download", dict(self.last, replace=[c["path"] for c in chosen]),
+                        self.last_remote)
         else:
-            set_look(self.note, "small", f"Copies to {target}")
-
-    def chosen(self):
-        return [self.days.item(i).data(Qt.UserRole) for i in range(self.days.count())
-                if self.days.item(i).checkState() == Qt.Checked]
-
-    def params(self):
-        if not self.chosen():
-            self.progress.end("warn", "Tick at least one day.")
-            return None
-        self.last = {"days": self.chosen()}
-        return self.last
-
-    def replace(self, chosen):
-        self.launch("scratch_copy", dict(self.last, replace=[c["remote"] for c in chosen]))
+            self.launch("scratch_copy", dict(self.last, replace=[c["remote"] for c in chosen]))
 
 
 class CleanupPage(JobPage):
     kind, start_text = "cleanup_check", "Check what is safe"
+    hlsort = True
 
     def __init__(self, win):
         super().__init__(win, "Clean up", "Frees space. Only sessions that are completely on "
@@ -411,7 +543,7 @@ class CleanupPage(JobPage):
         self.where = QComboBox()
         self.where.addItem("This PC", "local")
         self.where.addItem("Scratch drive", "scratch")
-        self.where.currentIndexChanged.connect(lambda _: self._clear())
+        self.where.currentIndexChanged.connect(lambda _: (self._clear(), self.update_hlsort()))
         self.controls.addLayout(row(label("Clean up", wrap=False), self.where, stretch=True))
         self.preview_btn.hide()
         self.units = table(["", "Session", "Status", "Size", "On scratch", "Details"], 5)
@@ -422,6 +554,17 @@ class CleanupPage(JobPage):
                             row(self.delete_btn, self.total, stretch=True))
         self.units.itemChanged.connect(lambda _: self._sum())
         self._clear()
+
+    def refresh(self):
+        self.update_hlsort()
+
+    def remote_ok(self):
+        return "" if self.where.currentData() == "scratch" else             "Only the scratch drive can be cleaned up from hlsort."
+
+    def attach(self, run):
+        self.where.setCurrentIndex(self.where.findData((run.get("params") or {}).get(
+            "where", "local")))
+        super().attach(run)
 
     def _clear(self):
         self.units.setRowCount(0)
@@ -505,11 +648,12 @@ class CleanupPage(JobPage):
                 return
             params["confirm"] = "DELETE"
         self._clear()
-        self.launch("cleanup_delete", params)
+        self.launch("cleanup_delete", params,
+                    not self.on_hlsort.isHidden() and self.on_hlsort.isChecked())
 
 
 class HistoryPage(Page):
-    NAMES = {"upload": "Upload", "download": "Download", "scratch_copy": "Scratch copy",
+    NAMES = {"upload": "Upload", "download": "Download", "scratch_copy": "Copy from this PC",
              "cleanup_check": "Clean-up check", "cleanup_delete": "Clean up"}
 
     def __init__(self, win):
@@ -605,6 +749,9 @@ class SettingsPage(Page):
         lines = [f"<b>{f.local}</b> → {f.collection}" for f in s.folders]
         lines.append(f"Scratch drive: {s.scratch_root or 'not used'}")
         lines.append(f"Downloads to: {s.download_target or 'not used'}")
+        if s.remote_host:
+            lines.append(f"Jobs on the scratch drive can run on hlsort ({s.remote_host}), "
+                         f"which sees it as {s.remote_scratch}")
         for level, text in config.problems(s):
             colour = "#b3261e" if level == "error" else "#8a5a00"
             lines.append(f"<span style='color:{colour}'>{text}</span>")

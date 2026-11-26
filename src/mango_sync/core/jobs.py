@@ -581,22 +581,45 @@ def local_days(settings):
     return days
 
 
-def scratch_copy(ctx, days, preview=False, replace=None, **_):
+def is_session(name):
+    """Session folders are named <yymmdd>_<animal>, e.g. 261101_XT040."""
+    day, _, animal = name.partition("_")
+    return day.isdigit() and bool(animal)
+
+
+def local_sessions(settings):
+    """{session: [types]} of the session folders on this PC, like list_sessions."""
+    found = {}
+    for f in settings.folders:
+        if os.path.isdir(f.local):
+            for e in os.scandir(f.local):
+                if e.is_dir() and is_session(e.name):
+                    found.setdefault(e.name, []).append(f.type_name)
+    return found
+
+
+def scratch_copy(ctx, days=(), sessions=(), target=None, preview=False, replace=None, **_):
+    """Copy session folders of this PC to <target>/<type>/<session> (target: the
+    scratch drive's raw_data unless given). Chosen by day (days) or by name (sessions)."""
     s, replace = ctx.settings, set(replace or [])
-    if not os.path.isdir(s.scratch_raw):
-        raise FileNotFoundError(f"Scratch drive not connected: {s.scratch_raw}")
+    target = target or s.scratch_raw
+    if not target or not os.path.isdir(target):
+        raise FileNotFoundError(f"Scratch drive not connected: {s.scratch_raw}"
+                                if target == s.scratch_raw else f"Folder not found: {target}")
+    days, names = set(days or ()), set(sessions or ())
     if preview:
         ctx.steps("Comparing with the scratch drive")
     else:
         ctx.steps("Comparing with the scratch drive", "Copying to the scratch drive",
                   "Checking files that were already on scratch")
     ctx.step(0)
-    sessions = {}           # the session folders of the chosen days, per folder
+    sessions = {}           # the chosen session folders, per folder
     for f in s.folders:
         if os.path.isdir(f.local):
             sessions[f.local] = [
                 e for e in sorted(os.scandir(f.local), key=lambda e: e.name)
-                if e.is_dir() and "_" in e.name and e.name.split("_", 1)[0] in days]
+                if e.is_dir() and is_session(e.name)
+                and (e.name in names or e.name.split("_", 1)[0] in days)]
     listing = Listing(ctx, sum(len(v) for v in sessions.values())
                       + len(s.folders) - len(sessions))
     new, check = [], []
@@ -609,7 +632,7 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
             listing.busy(e.path, "comparing")
             files = walk(e.path)
             for lf in files:
-                dst = os.path.join(s.scratch_raw, f.type_name, e.name, *lf.rel.split("/"))
+                dst = os.path.join(target, f.type_name, e.name, *lf.rel.split("/"))
                 if lf.busy:
                     ctx.result("busy", lf.path)
                 elif not os.path.exists(dst) or dst in replace:

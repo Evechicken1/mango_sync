@@ -8,13 +8,19 @@ APP = "ManGO Sync"
 
 
 def settings_dir():
-    return os.environ.get("MANGO_SYNC_CONFIG") or os.path.join(
-        os.environ.get("APPDATA", os.path.expanduser("~")), APP)
+    if os.environ.get("MANGO_SYNC_CONFIG"):
+        return os.environ["MANGO_SYNC_CONFIG"]
+    if os.name != "nt":
+        return os.path.expanduser("~/.config/mango-sync")
+    return os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), APP)
 
 
 def state_dir():
-    return os.environ.get("MANGO_SYNC_STATE") or os.path.join(
-        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), APP)
+    if os.environ.get("MANGO_SYNC_STATE"):
+        return os.environ["MANGO_SYNC_STATE"]
+    if os.name != "nt":       # e.g. on hlsort, where jobs run for the window
+        return os.path.expanduser("~/.local/state/mango-sync")
+    return os.path.join(os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), APP)
 
 
 def settings_path():
@@ -22,6 +28,10 @@ def settings_path():
 
 
 SERVER_ROOT = "/gbiomed/home/HAESLER/Data"
+
+# the lab's sorting machine, where jobs on the scratch drive can run instead of this PC
+REMOTE_HOST = "hlsort@10.38.78.235"
+REMOTE_SCRATCH = "/mnt/haesler_scratch"         # the scratch drive as hlsort sees it
 RAW = SERVER_ROOT + "/raw"
 
 # name -> (explanation, [(suggested local folder, ManGO collection)])
@@ -63,6 +73,9 @@ class Settings:
     download_types: list = field(
         default_factory=lambda: ["TDMS", "FLIR", "experiment_file"])
     outage_minutes: int = 30
+    remote_host: str = REMOTE_HOST      # "" = never run jobs elsewhere
+    remote_scratch: str = REMOTE_SCRATCH
+    remote_used: bool = False           # a job ran there once: look for runs at start
 
     @property
     def scratch_raw(self):
