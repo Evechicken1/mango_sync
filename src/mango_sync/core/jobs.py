@@ -59,9 +59,14 @@ class Context:
     def step(self, i):
         self.emit("phase", text=self._steps[i], step=i)
 
-    def count(self, done, total, name="", unit="folders"):
-        """Progress of a step that is counted in items rather than bytes."""
-        self.emit("progress", done=done, total=total, name=name, unit=unit)
+    def count(self, done, total, name="", unit="folders", stage="", listed=None, force=True):
+        """Progress of a step that is counted in items rather than bytes.
+        listed: files found so far. force=False skips it if one went out < 0.2 s ago."""
+        now = time.monotonic()
+        if force or now - self._last > 0.2:
+            self._last = now
+            self.emit("progress", done=done, total=total, name=name, unit=unit,
+                      stage=stage, listed=listed)
 
     def close(self):
         self.cache.save()
@@ -149,6 +154,49 @@ def walk(folder, junk=None):
                 continue
             out.append(LocalFile(os.path.relpath(path, folder).replace(os.sep, "/"), path))
     return out
+
+
+def walk_top(folder):
+    """walk(folder) in pieces: (loose files, subfolder entries). The loose files are
+    listed; each subfolder is listed later with walk_sub, so a long listing can
+    show progress per session folder. Together they give exactly walk(folder)."""
+    loose, subs = [], []
+    for e in sorted(os.scandir(folder), key=lambda e: e.name):
+        if e.is_dir():
+            if not e.is_symlink():      # os.walk does not descend into links either
+                subs.append(e)
+        elif not is_junk(e.name) and not is_part(e.name):
+            loose.append(LocalFile(e.name, e.path))
+    return loose, subs
+
+
+def walk_sub(entry):
+    files = walk(entry.path)
+    for lf in files:
+        lf.rel = f"{entry.name}/{lf.rel}"
+    return files
+
+
+class Listing:
+    """Steady progress for a step that lists folders: one unit per session folder,
+    and one per question to ManGO, with a running count of files found."""
+
+    def __init__(self, ctx, total):
+        self.ctx, self.total, self.done, self.files = ctx, total, 0, 0
+
+    def busy(self, name, stage, force=False):
+        """Now working on `name` (shown on the file line)."""
+        self.ctx.count(self.done, self.total, name, stage=stage, listed=self.files,
+                       force=force)
+
+    def tick(self, name="", files=0):
+        self.done += 1
+        self.files += files
+        self.ctx.count(self.done, self.total, name, listed=self.files,
+                       force=self.done >= self.total)
+
+
+ASKING = "asking ManGO which files it has"
 
 
 class Replica:
@@ -266,22 +314,36 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
         ctx.steps("Comparing with ManGO", "Uploading",
                   "Checking files that were already on ManGO")
     ctx.step(0)
+    tops = {local: walk_top(local) for local, _ in places if os.path.isdir(local)}
+    # units: per folder one question to ManGO, its loose files, and each subfolder
+    listing = Listing(ctx, sum(2 + len(subs) for _, subs in tops.values())
+                      + len(places) - len(tops))
     new, check = [], []
-    for i, (local, collection) in enumerate(places):
-        ctx.count(i, len(places), local)
-        if not os.path.isdir(local):
+    for local, collection in places:
+        if local not in tops:
             ctx.result("error", local, reason="folder not found")
+            listing.tick(local)
             continue
+        listing.busy(collection, ASKING, force=True)
         index = server_index(ctx.conn, collection)
-        for lf in walk(local):
-            remote, reps = f"{collection}/{lf.rel}", index.get(lf.rel, [])
-            if lf.busy:
-                ctx.result("busy", lf.path)
-            elif not reps:
-                new.append((lf, remote))
-            else:
-                check.append((lf, remote, reps))
-    ctx.count(len(places), len(places))
+        listing.tick(collection)
+        loose, subs = tops[local]
+
+        def pieces():
+            yield local, loose
+            for sub in subs:
+                listing.busy(sub.path, "listing")
+                yield sub.path, walk_sub(sub)
+        for path, files in pieces():
+            for lf in files:
+                remote, reps = f"{collection}/{lf.rel}", index.get(lf.rel, [])
+                if lf.busy:
+                    ctx.result("busy", lf.path)
+                elif not reps:
+                    new.append((lf, remote))
+                else:
+                    check.append((lf, remote, reps))
+            listing.tick(path, len(files))
 
     if preview:
         for lf, remote in new:
@@ -484,16 +546,24 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
         ctx.steps("Comparing with the scratch drive", "Copying to the scratch drive",
                   "Checking files that were already on scratch")
     ctx.step(0)
+    sessions = {}           # the session folders of the chosen days, per folder
+    for f in s.folders:
+        if os.path.isdir(f.local):
+            sessions[f.local] = [
+                e for e in sorted(os.scandir(f.local), key=lambda e: e.name)
+                if e.is_dir() and "_" in e.name and e.name.split("_", 1)[0] in days]
+    listing = Listing(ctx, sum(len(v) for v in sessions.values())
+                      + len(s.folders) - len(sessions))
     new, check = [], []
-    for i, f in enumerate(s.folders):
-        ctx.count(i, len(s.folders), f.local)
-        if not os.path.isdir(f.local):
+    for f in s.folders:
+        if f.local not in sessions:
             ctx.result("error", f.local, reason="folder not found on this PC")
+            listing.tick(f.local)
             continue
-        for e in sorted(os.scandir(f.local), key=lambda e: e.name):
-            if not e.is_dir() or e.name.split("_", 1)[0] not in days or "_" not in e.name:
-                continue
-            for lf in walk(e.path):
+        for e in sessions[f.local]:
+            listing.busy(e.path, "comparing")
+            files = walk(e.path)
+            for lf in files:
                 dst = os.path.join(s.scratch_raw, f.type_name, e.name, *lf.rel.split("/"))
                 if lf.busy:
                     ctx.result("busy", lf.path)
@@ -501,7 +571,7 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
                     new.append((lf, dst))
                 else:
                     check.append((lf, dst))
-    ctx.count(len(s.folders), len(s.folders))
+            listing.tick(e.path, len(files))
     if replace:
         new, check = [i for i in new if i[1] in replace], []
 
@@ -594,12 +664,17 @@ def cleanup_check(ctx, where, **_):
     ctx.steps("Comparing with ManGO", "Comparing contents")
     ctx.step(0)
     places = cleanup_places(ctx.settings, where)
-    for i, (label, folder, coll) in enumerate(places):
-        ctx.count(i, len(places), folder)
+    entries = {folder: [e for e in sorted(os.scandir(folder), key=lambda e: e.name.lower())
+                        if not is_junk(e.name) and not is_part(e.name)]
+               for _, folder, _ in places}
+    # units: per place one question to ManGO, then each session in it
+    listing = Listing(ctx, sum(1 + len(v) for v in entries.values()))
+    for label, folder, coll in places:
+        listing.busy(coll, ASKING, force=True)
         index = server_index(ctx.conn, coll)
-        for e in sorted(os.scandir(folder), key=lambda e: e.name.lower()):
-            if is_junk(e.name) or is_part(e.name):
-                continue
+        listing.tick(coll)
+        for e in entries[folder]:
+            listing.busy(e.path, "comparing")
             unit = {"label": label, "name": e.name, "path": e.path, "collection": coll,
                     "files": 0, "bytes": 0, "status": "", "reason": ""}
             units.append(unit)
@@ -607,7 +682,9 @@ def cleanup_check(ctx, where, **_):
                 files = unit_files(e.path, coll)
             except OSError as exc:
                 unit.update(status="error", reason=str(exc))
+                listing.tick(e.path)
                 continue
+            listing.tick(e.path, len(files))
             unit.update(files=len(files), bytes=sum(lf.size for lf, _ in files))
             if where == "local":
                 unit["on_scratch"] = _on_scratch(ctx.settings, label, e.name, files)
@@ -627,7 +704,6 @@ def cleanup_check(ctx, where, **_):
                             (f" and {len(bad) - 3} more" if len(bad) > 3 else ""))
             else:
                 hashing.append((unit, files))
-    ctx.count(len(places), len(places))
     ctx.step(1)
     ctx.start(len(hashing), sum(u["bytes"] for u, _ in hashing))
     for unit, files in hashing:

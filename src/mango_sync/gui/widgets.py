@@ -698,8 +698,16 @@ class Progress(QWidget):
         step.bar.setRange(0, 1000)
         step.bar.setValue(int(1000 * min(done, total) / total))
         if unit:
-            info = f"{done} of {total} {unit}"
-            step.final = f"{total} {unit}"
+            info = f"{done:,} of {total:,} {unit}"
+            step.final = f"{total:,} {unit}"
+            n = e.get("listed")
+            if n is not None:
+                files = f"{n:,} {'file' if n == 1 else 'files'}"
+                info += f", {files} found"
+                step.final += f", {files}"
+            rate = self._speed(self.samples, now, done, 30, 3)
+            if rate and done < total:
+                info += f", about {duration((total - done) / rate)} left"
         else:
             info = f"{human(done)} of {human(total)}"
             step.final = human(total)

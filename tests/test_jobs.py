@@ -296,7 +296,11 @@ def test_every_step_is_announced_and_reports_progress(env, old_file):
     phases = [(e["step"], e["text"]) for e in env.events if e["type"] == "phase"]
     assert phases == list(enumerate(steps))
     counted = [e for e in env.events if e["type"] == "progress" and e.get("unit")]
-    assert (counted[0]["done"], counted[-1]["done"], counted[-1]["total"]) == (0, 1, 1)
+    # one unit for asking ManGO, one for TDMS's loose files, one for the session folder
+    done = [e["done"] for e in counted]
+    assert done[0] == 0 and done == sorted(done)
+    assert (done[-1], counted[-1]["total"], counted[-1]["listed"]) == (3, 3, 1)
+    assert any(e["stage"] == jobs.ASKING for e in counted)
     env("upload", preview=True)
     assert [e["names"] for e in env.events if e["type"] == "steps"] == [steps[:1]]
     for kind, params in (("scratch_copy", {"days": ["261101"]}),
@@ -311,7 +315,7 @@ def _stages(events):
     """[(file name, stage)] in order, without repeats."""
     out = []
     for e in events:
-        if e["type"] == "progress" and e.get("stage"):
+        if e["type"] == "progress" and e.get("stage") and not e.get("unit"):
             key = (os.path.basename(e["name"]), e["stage"])
             if not out or out[-1] != key:
                 out.append(key)
@@ -335,3 +339,15 @@ def test_the_window_is_told_which_file_and_what_happens_to_it(env, old_file, tmp
     env("download", sessions=["261101_X"], target=str(tmp_path / "dl2"))
     assert _stages(env.events) == [
         ("big.bin", "receiving"), ("big.bin", "checking: reading it on this PC")]
+
+
+def test_walk_in_pieces_finds_exactly_what_walk_finds(old_file, tmp_path):
+    for rel in ("top.bin", "Thumbs.db", "x.mango-part", "a/1.bin", "a/b/2.bin",
+                "a/._mac", "c/3.bin", "empty/.keep"):
+        old_file(f"root/{rel}")
+    (tmp_path / "root" / "nothing").mkdir()
+    loose, subs = jobs.walk_top(tmp_path / "root")
+    pieces = loose + [lf for s in subs for lf in jobs.walk_sub(s)]
+    whole = jobs.walk(tmp_path / "root")
+    assert sorted((lf.rel, lf.path) for lf in pieces) ==         sorted((lf.rel, lf.path) for lf in whole)
+    assert [s.name for s in subs] == ["a", "c", "empty", "nothing"]
