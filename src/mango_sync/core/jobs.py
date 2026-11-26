@@ -1,8 +1,11 @@
 """The jobs behind the buttons: upload, download, scratch copy, clean up.
 
 Each job is independent. A job reports through ctx.emit(type, **fields):
-  phase(text)  plan(files, bytes)  progress(done, total, name)  note(text)
-  waiting(seconds_left)  result(status, path, ...)  units(units)  done(...)
+  steps(names)  phase(text, step)  plan(files, bytes)  note(text)
+  progress(done, total, name[, unit])  waiting(seconds_left)
+  result(status, path, ...)  units(units)  done(...)
+`steps` lists the steps of the run up front (the window shows a bar for each);
+`phase` starts step number `step`. progress without `unit` counts bytes.
 """
 
 import csv
@@ -43,6 +46,18 @@ class Context:
         self.totals = {}
         self._done = self._total = 0
         self._name, self._last = "", 0.0
+
+    def steps(self, *names):
+        """Announce the steps of this run; then start each with step(i)."""
+        self._steps = names
+        self.emit("steps", names=list(names))
+
+    def step(self, i):
+        self.emit("phase", text=self._steps[i], step=i)
+
+    def count(self, done, total, name="", unit="folders"):
+        """Progress of a step that is counted in items rather than bytes."""
+        self.emit("progress", done=done, total=total, name=name, unit=unit)
 
     def close(self):
         self.cache.save()
@@ -217,13 +232,19 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
     approved; then only those are uploaded."""
     if replace:
         return _replace(ctx, replace)
+    places = upload_places(ctx.settings, source)
     if folders is not None:
         wanted = {os.path.normcase(os.path.abspath(p)) for p in folders}
+        places = [(l, c) for l, c in places if os.path.normcase(os.path.abspath(l)) in wanted]
+    if preview:
+        ctx.steps("Comparing with ManGO")
+    else:
+        ctx.steps("Comparing with ManGO", "Uploading",
+                  "Checking files that were already on ManGO")
+    ctx.step(0)
     new, check = [], []
-    for local, collection in upload_places(ctx.settings, source):
-        if folders is not None and os.path.normcase(os.path.abspath(local)) not in wanted:
-            continue
-        ctx.emit("phase", text=f"Comparing {local} with ManGO")
+    for i, (local, collection) in enumerate(places):
+        ctx.count(i, len(places), local)
         if not os.path.isdir(local):
             ctx.result("error", local, reason="folder not found")
             continue
@@ -236,6 +257,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
                 new.append((lf, remote))
             else:
                 check.append((lf, remote, reps))
+    ctx.count(len(places), len(places))
 
     if preview:
         for lf, remote in new:
@@ -248,7 +270,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
                 ctx.result("present", lf.path)
         return ctx.finish(bytes=sum(lf.size for lf, _ in new), preview=True)
 
-    ctx.emit("phase", text="Uploading")
+    ctx.step(1)
     ctx.start(len(new), sum(lf.size for lf, _ in new))
     up, made = _uploader(ctx), set()
     for lf, remote in new:
@@ -272,7 +294,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
             _error(ctx, lf.path, exc)
         ctx.add(before + lf.size - ctx._done)
 
-    ctx.emit("phase", text="Checking files that were already on ManGO")
+    ctx.step(2)
     ctx.start(len(check), sum(lf.size for lf, *_ in check))
     for lf, remote, reps in check:
         ctx.file(lf.path)
@@ -298,7 +320,8 @@ def _uploader(ctx):
 
 
 def _replace(ctx, pairs):
-    ctx.emit("phase", text="Replacing the files you chose")
+    ctx.steps("Replacing the files you chose")
+    ctx.step(0)
     ctx.start(len(pairs), sum(os.path.getsize(p) for p, _ in pairs))
     up = _uploader(ctx)
     for local, remote in pairs:
@@ -347,21 +370,27 @@ def download(ctx, sessions, types=None, target=None, preview=False, replace=None
     """replace: local paths a person approved to overwrite."""
     s = ctx.settings
     target, replace = target or s.download_target, set(replace or [])
+    if preview:
+        ctx.steps("Listing on ManGO")
+    else:
+        ctx.steps("Listing on ManGO", "Downloading", "Checking files that were already here")
+    ctx.step(0)
+    pairs = [(sess, t) for sess in sessions for t in types or s.download_types]
     new, check = [], []
-    for sess in sessions:
-        for t in types or s.download_types:
-            coll = f"{s.raw_root}/{t}/{sess}"
-            ctx.emit("phase", text=f"Listing {t}/{sess}")
-            index = server_index(ctx.conn, coll)
-            if not index:
-                ctx.result("missing", f"{t}/{sess}")
-            for rel, reps in sorted(index.items()):
-                if not _safe(rel):
-                    ctx.result("error", f"{coll}/{rel}", reason="name not allowed on Windows")
-                    continue
-                item = (os.path.join(target, t, sess, *rel.split("/")), f"{coll}/{rel}", reps)
-                fresh = not os.path.exists(item[0]) or item[0] in replace
-                (new if fresh else check).append(item)
+    for i, (sess, t) in enumerate(pairs):
+        coll = f"{s.raw_root}/{t}/{sess}"
+        ctx.count(i, len(pairs), f"{t}/{sess}")
+        index = server_index(ctx.conn, coll)
+        if not index:
+            ctx.result("missing", f"{t}/{sess}")
+        for rel, reps in sorted(index.items()):
+            if not _safe(rel):
+                ctx.result("error", f"{coll}/{rel}", reason="name not allowed on Windows")
+                continue
+            item = (os.path.join(target, t, sess, *rel.split("/")), f"{coll}/{rel}", reps)
+            fresh = not os.path.exists(item[0]) or item[0] in replace
+            (new if fresh else check).append(item)
+    ctx.count(len(pairs), len(pairs))
     if replace:
         new, check = [i for i in new if i[0] in replace], []
 
@@ -376,7 +405,7 @@ def download(ctx, sessions, types=None, target=None, preview=False, replace=None
                 _conflict(ctx, LocalFile("", local), remote, reps, "size differs")
         return ctx.finish(bytes=sum(i[2][0].size for i in new), preview=True)
 
-    ctx.emit("phase", text="Downloading")
+    ctx.step(1)
     ctx.start(len(new), sum(i[2][0].size for i in new))
     down = Downloader(ctx.conn, ctx.verifier, ctx.journal, ctx.add,
                       lambda text: ctx.emit("note", text=text))
@@ -390,7 +419,7 @@ def download(ctx, sessions, types=None, target=None, preview=False, replace=None
             _error(ctx, local, exc)
         ctx.add(before + reps[0].size - ctx._done)
 
-    ctx.emit("phase", text="Checking files that were already here")
+    ctx.step(2)
     ctx.start(len(check), sum(i[2][0].size for i in check))
     for local, remote, reps in check:
         ctx.file(local)
@@ -425,8 +454,15 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
     s, replace = ctx.settings, set(replace or [])
     if not os.path.isdir(s.scratch_raw):
         raise FileNotFoundError(f"Scratch drive not connected: {s.scratch_raw}")
+    if preview:
+        ctx.steps("Comparing with the scratch drive")
+    else:
+        ctx.steps("Comparing with the scratch drive", "Copying to the scratch drive",
+                  "Checking files that were already on scratch")
+    ctx.step(0)
     new, check = [], []
-    for f in s.folders:
+    for i, f in enumerate(s.folders):
+        ctx.count(i, len(s.folders), f.local)
         if not os.path.isdir(f.local):
             ctx.result("error", f.local, reason="folder not found on this PC")
             continue
@@ -441,6 +477,7 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
                     new.append((lf, dst))
                 else:
                     check.append((lf, dst))
+    ctx.count(len(s.folders), len(s.folders))
     if replace:
         new, check = [i for i in new if i[1] in replace], []
 
@@ -460,7 +497,7 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
                 differs(lf, dst, "size differs")
         return ctx.finish(bytes=sum(lf.size for lf, _ in new), preview=True)
 
-    ctx.emit("phase", text="Copying to the scratch drive")
+    ctx.step(1)
     ctx.start(len(new), sum(lf.size for lf, _ in new))
     for lf, dst in new:
         ctx.file(lf.path)
@@ -474,7 +511,7 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
             _error(ctx, lf.path, exc)
         ctx.add(before + lf.size - ctx._done)
 
-    ctx.emit("phase", text="Checking files that were already on scratch")
+    ctx.step(2)
     ctx.start(len(check), sum(lf.size for lf, _ in check))
     for lf, dst in check:
         ctx.file(lf.path)
@@ -528,8 +565,11 @@ def has_parts(path):
 def cleanup_check(ctx, where, **_):
     """Which units are completely on ManGO? Deletes nothing."""
     units, hashing = [], []
-    for label, folder, coll in cleanup_places(ctx.settings, where):
-        ctx.emit("phase", text=f"Comparing {label}")
+    ctx.steps("Comparing with ManGO", "Comparing contents")
+    ctx.step(0)
+    places = cleanup_places(ctx.settings, where)
+    for i, (label, folder, coll) in enumerate(places):
+        ctx.count(i, len(places), folder)
         index = server_index(ctx.conn, coll)
         for e in sorted(os.scandir(folder), key=lambda e: e.name.lower()):
             if is_junk(e.name) or is_part(e.name):
@@ -561,7 +601,8 @@ def cleanup_check(ctx, where, **_):
                             (f" and {len(bad) - 3} more" if len(bad) > 3 else ""))
             else:
                 hashing.append((unit, files))
-    ctx.emit("phase", text="Comparing contents")
+    ctx.count(len(places), len(places))
+    ctx.step(1)
     ctx.start(len(hashing), sum(u["bytes"] for u, _ in hashing))
     for unit, files in hashing:
         unit["status"] = "safe"
@@ -629,7 +670,8 @@ def cleanup_delete(ctx, where, paths, confirm="", trash=None, **_):
             total += sum(lf.size for lf, _ in unit_files(p, coll))
         except OSError:
             pass
-    ctx.emit("phase", text="Checking once more, then deleting")
+    ctx.steps("Checking once more, then deleting")
+    ctx.step(0)
     ctx.start(len(chosen), total)
     freed = 0
     for path, coll in chosen:

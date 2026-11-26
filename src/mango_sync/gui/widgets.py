@@ -1,5 +1,6 @@
 """Shared pieces: style, folder table, server browser, login button, result lists."""
 
+import html
 import os
 
 from PySide6.QtCore import Qt, QUrl, Signal
@@ -496,41 +497,130 @@ class Results(QWidget):
             self.replace.emit(chosen)
 
 
+class _Step:
+    """One step of a run: a line of text and its own bar."""
+
+    MARK = {"pending": ("○", "#a5a7ab"), "active": ("●", "#b85c00"),
+            "done": ("✓", "#2f7d3b"), "stopped": ("■", "#8a5a00")}
+
+    def __init__(self, name, layout):
+        self.name, self.state, self.info, self.final, self.moved = name, "pending", "", "", False
+        self.label = label("", "", False)
+        self.label.setTextFormat(Qt.RichText)
+        self.bar = QProgressBar()
+        self.bar.setTextVisible(False)
+        self.bar.setFixedHeight(8)
+        self.bar.setRange(0, 1000)
+        self.bar.setValue(0)
+        layout.addWidget(self.label)
+        layout.addWidget(self.bar)
+        self.paint()
+
+    def set(self, state, info=None):
+        self.state = state
+        if info is not None:
+            self.info = info
+        if state == "done":
+            self.bar.setRange(0, 1000)
+            self.bar.setValue(1000)
+            self.info = self.final if self.moved else "nothing to do"
+        self.paint()
+
+    def paint(self):
+        mark, colour = self.MARK[self.state]
+        name_colour = "#a5a7ab" if self.state == "pending" else "#23262b"
+        text = (f"<span style='color:{colour}'>{mark}</span>&nbsp; "
+                f"<span style='color:{name_colour}'>{html.escape(self.name)}</span>")
+        if self.info:
+            text += f"<span style='color:#666a71'>&nbsp; · &nbsp;{html.escape(self.info)}</span>"
+        self.label.setText(text)
+
+    def remove(self):
+        for w in (self.label, self.bar):
+            w.hide()
+            w.deleteLater()
+
+
 class Progress(QWidget):
-    """Progress bar with speed, time left and outage countdown."""
+    """A bar for each step of a run, with speed, time left and outage countdown."""
 
     def __init__(self):
         super().__init__()
-        self.bar = QProgressBar()
-        self.bar.setTextVisible(False)
-        self.bar.setFixedHeight(10)
         self.text, self.file = label("", "", False), label("", "small", False)
+        self.busy = QProgressBar()          # moves until the first step starts
+        self.busy.setTextVisible(False)
+        self.busy.setFixedHeight(8)
+        self.busy.setRange(0, 0)
+        self.box = QVBoxLayout()
+        self.box.setSpacing(3)
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
-        for w in (self.text, self.bar, self.file):
-            v.addWidget(w)
-        self.phase, self.samples = "", []
+        v.addWidget(self.text)
+        v.addWidget(self.busy)
+        v.addLayout(self.box)
+        v.addWidget(self.file)
+        self.steps, self.current, self.samples, self.running = [], None, [], False
         self.hide()
 
+    def _clear(self):
+        for s in self.steps:
+            s.remove()
+        self.steps, self.current = [], None
+
     def begin(self, text):
+        """A new run starts (or waits for another one)."""
+        self._clear()
         self.show()
-        self.phase, self.samples = text, []
-        self.bar.setRange(0, 0)
-        self.bar.show()
-        self.file.show()
+        self.running, self.samples = True, []
         set_look(self.text, "", text)
+        self.text.show()
+        self.busy.show()
         self.file.setText("")
+        self.file.show()
 
     def end(self, look, text):
+        """Show the outcome. The steps of the run that just ended stay visible."""
         self.show()
-        self.bar.hide()
+        self.busy.hide()
         self.file.hide()
         set_look(self.text, look, text)
+        self.text.show()
+        if not self.running:
+            self._clear()           # a message before any run: no old steps under it
+        elif self.current is not None and self.current.state == "active":
+            self.current.set("stopped")
+        self.running = False
+
+    def complete(self):
+        """The run reached its end: every step is done."""
+        for s in self.steps:
+            s.set("done")
+        self.current = None
+        self.busy.hide()
+        self.file.setText("")
+
+    def _start(self, text, i):
+        self.busy.hide()
+        self.text.hide()
+        if i is None or i >= len(self.steps):
+            self.steps.append(_Step(text, self.box))
+            i = len(self.steps) - 1
+        for s in self.steps[:i]:
+            if s.state != "done":
+                s.set("done")
+        self.current = self.steps[i]
+        self.current.name = text
+        self.current.set("active")
+        self.samples = []
 
     def event_(self, e, now):
         kind = e["type"]
-        if kind == "phase":
-            self.begin(e["text"])
+        if kind == "steps":
+            self._clear()
+            for name in e["names"]:
+                self.steps.append(_Step(name, self.box))
+        elif kind == "phase":
+            self._start(e["text"], e.get("step"))
         elif kind == "plan":
             self.samples = []
         elif kind == "note":
@@ -538,17 +628,28 @@ class Progress(QWidget):
         elif kind == "waiting":
             set_look(self.text, "warn", "Connection lost. Waiting for it to return "
                      f"(pausing after {duration(e['seconds_left'])})…")
+            self.text.show()
             self.samples = []
-        elif kind == "progress" and e["total"]:
-            self.samples = [s for s in self.samples if now - s[0] < 20] + [(now, e["done"])]
-            self.bar.setRange(0, 1000)
-            self.bar.setValue(int(1000 * e["done"] / e["total"]))
-            text = f"{self.phase}: {human(e['done'])} of {human(e['total'])}"
+        elif kind == "progress" and e["total"] and self.current is not None:
+            self._progress(self.current, e, now)
+
+    def _progress(self, step, e, now):
+        self.text.hide()                # a connection warning is over once data moves
+        done, total, unit = e["done"], e["total"], e.get("unit")
+        step.moved = True
+        step.bar.setRange(0, 1000)
+        step.bar.setValue(int(1000 * min(done, total) / total))
+        if unit:
+            info = f"{done} of {total} {unit}"
+            step.final = f"{total} {unit}"
+        else:
+            self.samples = [s for s in self.samples if now - s[0] < 20] + [(now, done)]
+            info = f"{human(done)} of {human(total)}"
+            step.final = human(total)
             (t0, d0), (t1, d1) = self.samples[0], self.samples[-1]
             if t1 - t0 > 2 and d1 > d0:
                 speed = (d1 - d0) / (t1 - t0)
-                text += (f", {human(speed)}/s, about "
-                         f"{duration((e['total'] - e['done']) / speed)} left")
-            set_look(self.text, "", text)
-            name = e["name"]
-            self.file.setText(name if len(name) < 110 else "…" + name[-108:])
+                info += f", {human(speed)}/s, about {duration((total - done) / speed)} left"
+        step.set(step.state, info)
+        name = e.get("name") or ""
+        self.file.setText(name if len(name) < 110 else "…" + name[-108:])

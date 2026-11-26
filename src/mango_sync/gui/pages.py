@@ -104,6 +104,7 @@ class JobPage(Page):
         if e["type"] == "result":
             self.results.add(e)
         elif e["type"] == "done":
+            self.progress.complete()
             self.done(e)
         else:
             self.progress.event_(e, time.monotonic())
@@ -174,7 +175,9 @@ class UploadPage(JobPage):
         ticked = {b.property("local") for b in self._boxes() if b.isChecked()}
         self.shown = key
         while self.boxes.count():
-            self.boxes.takeAt(0).widget().deleteLater()
+            old = self.boxes.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
         for local, coll in wanted:
             b = QCheckBox(f"{local}   →   {coll}")
             b.setProperty("local", local)

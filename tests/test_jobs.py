@@ -284,3 +284,24 @@ def test_one_job_at_a_time():
     with worker.Lock():
         with pytest.raises(worker.Busy):
             worker.Lock().__enter__()
+
+
+def test_every_step_is_announced_and_reports_progress(env, old_file):
+    """The window draws one bar per announced step; each phase must name one of them."""
+    old_file("TDMS/261101_X/a.bin", b"a")
+    env("upload")
+    steps = next(e["names"] for e in env.events if e["type"] == "steps")
+    assert steps == ["Comparing with ManGO", "Uploading",
+                     "Checking files that were already on ManGO"]
+    phases = [(e["step"], e["text"]) for e in env.events if e["type"] == "phase"]
+    assert phases == list(enumerate(steps))
+    counted = [e for e in env.events if e["type"] == "progress" and e.get("unit")]
+    assert (counted[0]["done"], counted[-1]["done"], counted[-1]["total"]) == (0, 1, 1)
+    env("upload", preview=True)
+    assert [e["names"] for e in env.events if e["type"] == "steps"] == [steps[:1]]
+    for kind, params in (("scratch_copy", {"days": ["261101"]}),
+                         ("cleanup_check", {"where": "local"}),
+                         ("download", {"sessions": ["261101_X"]})):
+        env(kind, **params)
+        names = next(e["names"] for e in env.events if e["type"] == "steps")
+        assert all(names[e["step"]] == e["text"] for e in env.events if e["type"] == "phase")
