@@ -11,6 +11,7 @@ Each job is independent. A job reports through ctx.emit(type, **fields):
 import csv
 import datetime as dt
 import os
+import re
 import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -481,9 +482,37 @@ def read_sessions(csv_path):
                                   if not k.startswith("_") and not k.endswith("_")))
 
 
+SESSION_RE = re.compile(r"^(\d{6})_([^_]+)(?:_.*)?$")
+
+
+def session_key(folder):
+    """(day, animal) of a session folder: 261101_XT040, or an ephys run such as
+    250123_KK152_1_g0 (day 250123, animal KK152); None if the name is neither."""
+    m = SESSION_RE.match(folder)
+    return (m[1], m[2]) if m else None
+
+
+def group_sessions(found):
+    """{folder: [types]} -> ({"day_animal": {type: [folders]}}, [other folders])."""
+    groups, other = {}, []
+    for folder, types in found.items():
+        key = session_key(folder)
+        if key is None:
+            other.append(folder)
+            continue
+        for t in types:
+            groups.setdefault("_".join(key), {}).setdefault(t, []).append(folder)
+    for per_type in groups.values():
+        for folders in per_type.values():
+            folders.sort()
+    return groups, sorted(other)
+
+
 def list_sessions(ctx, types=None, **_):
-    """Session folders on ManGO: {session: [types]}."""
+    """Session folders on ManGO: {folder: [types]}. types="all": every type in raw."""
     found = {}
+    if types == "all":
+        types = ctx.conn.list_collections(ctx.settings.raw_root)
     for t in types or ctx.settings.download_types:
         coll = f"{ctx.settings.raw_root}/{t}"
         if ctx.conn.collection_exists(coll):
@@ -497,8 +526,11 @@ def _safe(rel):
     return not any(p in ("", ".", "..") or set(p) & set('\\:*?"<>|') for p in rel.split("/"))
 
 
-def download(ctx, sessions, types=None, target=None, preview=False, replace=None, **_):
-    """replace: local paths a person approved to overwrite."""
+def download(ctx, sessions=(), types=None, target=None, preview=False, replace=None,
+             folders=None, **_):
+    """Each session folder of each type, or exactly `folders` ([[type, folder]], e.g.
+    ["ephys", "250123_KK152_1_g0"]) when given. replace: local paths a person
+    approved to overwrite."""
     s = ctx.settings
     target, replace = target or s.download_target, set(replace or [])
     if preview:
@@ -506,7 +538,8 @@ def download(ctx, sessions, types=None, target=None, preview=False, replace=None
     else:
         ctx.steps("Listing on ManGO", "Downloading", "Checking files that were already here")
     ctx.step(0)
-    pairs = [(sess, t) for sess in sessions for t in types or s.download_types]
+    pairs = ([(f, t) for t, f in folders] if folders is not None else
+             [(sess, t) for sess in sessions for t in types or s.download_types])
     new, check = [], []
     for i, (sess, t) in enumerate(pairs):
         coll = f"{s.raw_root}/{t}/{sess}"

@@ -5,12 +5,13 @@ import os
 import re
 import time
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QTableWidget,
-    QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QStyle,
+    QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTreeWidget, QTreeWidgetItem,
+    QVBoxLayout, QWidget,
 )
 
 from ..core.config import Folder
@@ -754,3 +755,167 @@ class Progress(QWidget):
             if speed:
                 info += f", {human(speed)}/s, about {duration((total - done) / speed)} left"
         step.set(step.state, info)
+
+
+# --------------------------------------------------------------------------
+# Overview of sessions: rows = days, columns = animals, a mark per file type
+# --------------------------------------------------------------------------
+def type_marks(types):
+    """{type: short mark} that differ from each other: TDMS -> TD, FLIR -> FL, ..."""
+    marks = {}
+    for t in types:
+        letters = re.sub(r"[^A-Za-z0-9]", "", t) or t
+        n = 2
+        while letters[:n].upper() in marks.values() and n < len(letters):
+            n += 1
+        mark = letters[:n].upper()
+        while mark in marks.values():
+            mark += "'"
+        marks[t] = mark
+    return marks
+
+
+def _animal_order(name):
+    m = re.match(r"^([A-Za-z]*)(\d*)(.*)$", name)
+    return (m[1].upper(), int(m[2]) if m[2] else -1, m[3])
+
+
+class _MarksDelegate(QStyledItemDelegate):
+    BOX_W, BOX_H, GAP = 22, 16, 3
+
+    def __init__(self, grid):
+        super().__init__(grid)
+        self.grid = grid
+
+    def paint(self, p, option, index):
+        key = index.data(SessionGrid.KEY)
+        if not key:
+            return
+        present = index.data(SessionGrid.TYPES) or ()
+        p.save()
+        if key in self.grid.ticked:
+            p.fillRect(option.rect, QColor("#fbd9b0"))
+        elif option.state & QStyle.State_MouseOver:
+            p.fillRect(option.rect, QColor("#f2f0ec"))
+        font = p.font()
+        font.setPointSizeF(7.5)
+        font.setBold(True)
+        p.setFont(font)
+        x = option.rect.left() + 4
+        y = option.rect.center().y() - self.BOX_H // 2
+        for t in self.grid.types:
+            box = QRect(x, y, self.BOX_W, self.BOX_H)
+            if t in present:
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor("#2f7d3b"))
+                p.drawRoundedRect(box, 3, 3)
+                p.setPen(QColor("white"))
+            else:
+                p.setPen(QColor("#d6d6d1"))
+                p.setBrush(Qt.NoBrush)
+                p.drawRoundedRect(box.adjusted(0, 0, -1, -1), 3, 3)
+                p.setPen(QColor("#c2c2bc"))
+            p.drawText(box, Qt.AlignCenter, self.grid.marks[t])
+            x += self.BOX_W + self.GAP
+        p.restore()
+
+    def sizeHint(self, option, index):
+        n = max(1, len(self.grid.types))
+        return QSize(8 + n * (self.BOX_W + self.GAP), self.BOX_H + 10)
+
+
+class SessionGrid(QTableWidget):
+    """Which file types are there for each animal on each day. Clicking a cell ticks
+    that session; clicking a day or an animal ticks the whole row or column."""
+
+    KEY, TYPES = Qt.UserRole, Qt.UserRole + 1
+    toggled = Signal(list, bool)        # keys, ticked or not
+
+    def __init__(self):
+        super().__init__(0, 0)
+        self.types, self.marks, self.ticked = [], {}, set()
+        self.days, self.animals = [], []
+        self.setItemDelegate(_MarksDelegate(self))
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.setSelectionMode(QAbstractItemView.NoSelection)
+        self.setMouseTracking(True)
+        self.setStyleSheet("QTableWidget { gridline-color: #ecece8; }")
+        self.cellClicked.connect(self._cell)
+        self.horizontalHeader().sectionClicked.connect(lambda c: self._line(col=c))
+        self.verticalHeader().sectionClicked.connect(lambda r: self._line(row=r))
+        self.horizontalHeader().setToolTip("Click an animal to tick all its sessions")
+        self.verticalHeader().setToolTip("Click a day to tick all its sessions")
+
+    def set_sessions(self, groups, types):
+        """groups: {"day_animal": {type: [folders]}}; types: the file types to show."""
+        self.types, self.marks = list(types), type_marks(types)
+        cells = {}
+        for key, per_type in groups.items():
+            day, _, animal = key.partition("_")
+            cells[(day, animal)] = (key, set(per_type))
+        self.days = sorted({d for d, _ in cells}, reverse=True)
+        self.animals = sorted({a for _, a in cells}, key=_animal_order)
+        self.clear()
+        self.setRowCount(len(self.days))
+        self.setColumnCount(len(self.animals))
+        self.setVerticalHeaderLabels(self.days)
+        self.setHorizontalHeaderLabels(self.animals)
+        for r, day in enumerate(self.days):
+            for c, animal in enumerate(self.animals):
+                key, present = cells.get((day, animal), (None, set()))
+                item = QTableWidgetItem()
+                item.setFlags(Qt.ItemIsEnabled)
+                if key:
+                    item.setData(self.KEY, key)
+                    item.setData(self.TYPES, sorted(present))
+                    lines = [f"{chr(0x2713) if t in present else chr(0x2717)}  {t}"
+                             for t in self.types]
+                    item.setToolTip(key + "\n" + "\n".join(lines) + "\n\nClick to tick it")
+                self.setItem(r, c, item)
+        width = _MarksDelegate.BOX_W + _MarksDelegate.GAP
+        self.horizontalHeader().setMinimumSectionSize(40)
+        self.horizontalHeader().setDefaultSectionSize(8 + max(1, len(self.types)) * width)
+        self.verticalHeader().setDefaultSectionSize(_MarksDelegate.BOX_H + 10)
+
+    def set_ticked(self, keys):
+        self.ticked = set(keys)
+        self.viewport().update()
+
+    def filter(self, text):
+        """Show only the rows and columns with a session whose name contains text."""
+        text = text.lower()
+        rows, cols = set(), set()
+        for r in range(self.rowCount()):
+            for c in range(self.columnCount()):
+                key = self.item(r, c).data(self.KEY)
+                if key and text in key.lower():
+                    rows.add(r)
+                    cols.add(c)
+        for r in range(self.rowCount()):
+            self.setRowHidden(r, r not in rows)
+        for c in range(self.columnCount()):
+            self.setColumnHidden(c, c not in cols)
+
+    def keys_in(self, row=None, col=None):
+        """Session keys of the shown cells (of one row or column)."""
+        out = []
+        for r in range(self.rowCount()):
+            if self.isRowHidden(r) or (row is not None and r != row):
+                continue
+            for c in range(self.columnCount()):
+                if self.isColumnHidden(c) or (col is not None and c != col):
+                    continue
+                key = self.item(r, c).data(self.KEY)
+                if key:
+                    out.append(key)
+        return out
+
+    def _cell(self, r, c):
+        key = self.item(r, c).data(self.KEY)
+        if key:
+            self.toggled.emit([key], key not in self.ticked)
+
+    def _line(self, row=None, col=None):
+        keys = self.keys_in(row, col)
+        if keys:
+            self.toggled.emit(keys, not all(k in self.ticked for k in keys))

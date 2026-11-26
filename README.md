@@ -43,6 +43,12 @@ They work separately; use only what you need.
 
 **Preview** shows what would happen and changes nothing.
 
+**Overview** (Download page) shows what is on ManGO at a glance: a row per day, a column per
+animal, and in each cell a mark per file type (green = there, grey = missing). Click a cell, a
+day or an animal to tick it; the filter narrows rows and columns. Ephys runs such as
+`250123_KK152_1_g0` count for animal KK152 on day 250123. Choose the file types to download
+under the overview; the app remembers them.
+
 **Upload from the scratch drive:** set *From* to *Scratch drive* and tick the folders to
 send. `raw_data\<folder>` goes to `raw/<folder>` on ManGO and `preprocessed_data\<folder>`
 to `preprocessed/<folder>`, the same places Clean up checks. Nothing is ticked at first,

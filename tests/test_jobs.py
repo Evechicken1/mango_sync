@@ -427,3 +427,26 @@ def test_phy_cache_folders_are_skipped_and_reported(env, old_file, tmp_path):
     env("cleanup_delete", where="local", paths=[str(tmp_path / "TDMS/261101_X")])
     assert not (tmp_path / "TDMS/261101_X/imec0_ks4/spike_times.npy").exists()
     assert (tmp_path / "TDMS/261101_X/imec0_ks4/.phy/spikes_per_cluster.pkl").exists()
+
+
+def test_download_exact_folders_such_as_ephys_runs(env, tmp_path):
+    E = "/gbiomed/home/LAB/Data/raw/ephys"
+    env.mango.objects[E + "/261101_X_g0/imec0/a.bin"] = Obj(b"a")
+    env.mango.objects[E + "/261101_X_2_g0/b.bin"] = Obj(b"b")
+    res = env("download", sessions=["261101_X"], target=str(tmp_path / "dl3"),
+              folders=[["ephys", "261101_X_g0"], ["ephys", "261101_X_2_g0"],
+                       ["TDMS", "261101_X"]])
+    assert (tmp_path / "dl3/ephys/261101_X_g0/imec0/a.bin").read_bytes() == b"a"
+    assert (tmp_path / "dl3/ephys/261101_X_2_g0/b.bin").read_bytes() == b"b"
+    assert res["261101_X"]["status"] == "missing"        # no TDMS for it
+
+
+def test_session_names_group_by_day_and_animal():
+    assert jobs.session_key("250123_KK152_1_g0") == ("250123", "KK152")
+    assert jobs.session_key("261101_XT040") == ("261101", "XT040")
+    assert jobs.session_key("test_fin") is None and jobs.session_key("261107") is None
+    groups, other = jobs.group_sessions({"261101_XT040": ["TDMS"], "261101_XT040_g0":
+                                         ["ephys"], "sweep_XT027": ["ephys"]})
+    assert groups == {"261101_XT040": {"TDMS": ["261101_XT040"],
+                                       "ephys": ["261101_XT040_g0"]}}
+    assert other == ["sweep_XT027"]

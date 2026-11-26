@@ -1,5 +1,6 @@
 """The pages of the main window. Each works on its own."""
 
+import html
 import json
 import os
 import time
@@ -7,17 +8,17 @@ import time
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QInputDialog, QLineEdit,
-    QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QSpinBox, QSplitter,
-    QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QHBoxLayout, QInputDialog,
+    QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPlainTextEdit, QSpinBox,
+    QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .. import __version__, remote_client, worker
 from ..core import config, jobs
 from .runner import Job
 from .widgets import (
-    STATUS, LoginPanel, PathEdit, Progress, Results, button, cell, check_cell, human, label,
-    plural, row, set_look, table,
+    STATUS, LoginPanel, PathEdit, Progress, Results, SessionGrid, button, cell, check_cell,
+    human, label, plural, row, set_look, table, type_marks,
 )
 
 
@@ -299,15 +300,16 @@ class UploadPage(JobPage):
 
 
 class DownloadPage(JobPage):
-    """Gets sessions from ManGO, or copies them from this PC (to the scratch drive)."""
+    """Gets sessions from ManGO, or copies them from this PC (to the scratch drive).
+    The sessions show as a list or as an overview: days x animals, a mark per file type."""
 
     kind, start_text, there = "download", "Download", "this PC"
     hlsort = True
 
     def __init__(self, win):
         super().__init__(win, "Download", "Gets sessions from ManGO, or copies them from this "
-                         "PC to the scratch drive. Tick them in the list, by animal or day, "
-                         "or from an exp_info CSV.")
+                         "PC to the scratch drive. Tick them in the list or the overview, by "
+                         "animal or day, or from an exp_info CSV.")
         self.source = QComboBox()
         self.source.addItem("ManGO", "mango")
         self.source.addItem("This PC (copy to the scratch drive)", "local")
@@ -320,12 +322,30 @@ class DownloadPage(JobPage):
         self.find.setPlaceholderText("Filter, for example 2611 or XT040")
         self.find.textChanged.connect(self._filter)
         self.load_btn = button("Load the list from ManGO", self._load)
+        self.list_btn = button("List", lambda: self._view(0))
+        self.grid_btn = button("Overview", lambda: self._view(1))
+        for b in (self.list_btn, self.grid_btn):
+            b.setCheckable(True)
         self.controls.addLayout(row(self.load_btn, button("Tick from CSV…", self._csv),
-                                    self.find))
+                                    self.find, self.list_btn, self.grid_btn))
         self.list = QListWidget()
-        self.list.setMaximumHeight(190)
-        self.list.itemChanged.connect(lambda _: self._count())
-        self.controls.addWidget(self.list)
+        self.list.itemChanged.connect(lambda _: self._ticks_changed())
+        self.grid = SessionGrid()
+        self.grid.toggled.connect(self._grid_toggled)
+        self.views = QStackedWidget()
+        self.views.addWidget(self.list)
+        self.views.addWidget(self.grid)
+        self.views.setMinimumHeight(340)
+        self.controls.addWidget(self.views)
+        self.legend = label("", "small")
+        self.legend.setTextFormat(Qt.RichText)
+        self.controls.addWidget(self.legend)
+        self.types_row = QHBoxLayout()
+        self.types_label = label("File types to download", "small", False)
+        self.types_row.addWidget(self.types_label)
+        self.types_row.addStretch(1)
+        self.controls.addLayout(self.types_row)
+        self.type_boxes = {}
         self.animal = QComboBox()
         self.day = QComboBox()
         for box, what in ((self.animal, "animal"), (self.day, "day")):
@@ -336,7 +356,9 @@ class DownloadPage(JobPage):
             button("Tick all shown", lambda: self._tick(True), "link"),
             button("Untick all", lambda: self._tick(False), "link"), stretch=True))
         self.listing, self.last = None, None
-        self._groups()
+        self.groups, self.other, self.all_types = {}, [], []
+        self._set_found({})
+        self._view(0)
         self._mode(first=True)
 
     # --- mode -------------------------------------------------------------
@@ -348,7 +370,9 @@ class DownloadPage(JobPage):
 
     def _default_target(self, mode):
         # downloads without a folder of their own go to the scratch drive, like copies
-        return (self.s.download_target or self.s.scratch_raw) if mode == "mango"             else self.s.scratch_raw
+        if mode == "mango":
+            return self.s.download_target or self.s.scratch_raw
+        return self.s.scratch_raw
 
     def _mode(self, first=False):
         mode = self.mode()
@@ -365,9 +389,7 @@ class DownloadPage(JobPage):
             ["", "File", "This PC", "ManGO"] if mode == "mango" else
             ["", "File", "This PC", "Copy"])
         if not first:
-            self.list.clear()
-            self._groups()
-            self._count()
+            self._set_found({})
             if mode == "local":
                 self._load()
         self.update_hlsort()
@@ -387,20 +409,15 @@ class DownloadPage(JobPage):
             return "Only downloads to the scratch drive can run on hlsort."
         return ""
 
-    # --- the list -----------------------------------------------------------
+    # --- loading ------------------------------------------------------------
     def _load(self):
         if self.mode() == "local":
-            ticked = set(self.chosen())
-            self.list.clear()
             try:
                 found = jobs.local_sessions(self.s)
             except OSError as exc:
                 set_look(self.count, "bad", str(exc))
                 return
-            for name in sorted(found, reverse=True):
-                self._add(name, f"{name}   ({', '.join(found[name])})", name in ticked)
-            self._groups()
-            self._count()
+            self._set_found(found)
             if not found:
                 set_look(self.count, "warn", "No session folders found in this PC's "
                                              "upload folders.")
@@ -409,13 +426,11 @@ class DownloadPage(JobPage):
             return
         self.load_btn.setEnabled(False)
         self.count.setText("Loading…")
-        self.listing = Job("list_sessions", {}, self.s, self)
+        self.listing = Job("list_sessions", {"types": "all"}, self.s, self)
 
         def event(e):
             if e["type"] == "sessions":
-                for name in sorted(e["sessions"], reverse=True):
-                    self._add(name, f"{name}   ({', '.join(e['sessions'][name])})")
-                self._groups()
+                self._set_found(e["sessions"])
 
         def finished(code):
             job, self.listing = self.listing, None
@@ -428,6 +443,70 @@ class DownloadPage(JobPage):
         self.listing.event.connect(event)
         self.listing.finished.connect(finished)
         self.listing.start()
+
+    def _set_found(self, found):
+        """found: {folder: [types]} from ManGO or this PC. Keeps what was ticked."""
+        ticked = set(self.chosen())
+        self.groups, self.other = jobs.group_sessions(found)
+        self.all_types = sorted({t for ts in found.values() for t in ts}, key=str.lower)
+        self.list.blockSignals(True)
+        self.list.clear()
+        for key in sorted(self.groups, reverse=True):
+            per = self.groups[key]
+            self._add(key, f"{key}   ({', '.join(t for t in self.all_types if t in per)})",
+                      key in ticked)
+        for key in sorted(ticked - set(self.groups), reverse=True):
+            self._add(key, f"{key}   (not found)", True)     # ticked from a CSV
+        self.list.blockSignals(False)
+        self.grid.set_sessions(self.groups, self.all_types)
+        self._type_boxes()
+        self._tick_menus()
+        self._legend()
+        self._filter(self.find.text())
+        self._ticks_changed()
+
+    def _type_boxes(self):
+        """A checkbox per file type found on ManGO; ticked as in the settings at first."""
+        before = {t: b.isChecked() for t, b in self.type_boxes.items()}
+        for b in self.type_boxes.values():
+            self.types_row.removeWidget(b)
+            b.deleteLater()
+        self.type_boxes = {}
+        # as in the settings; with none there: everything but raw ephys (very large)
+        wanted = set(self.s.download_types) or {t for t in self.all_types if t != "ephys"}
+        for t in self.all_types:
+            b = QCheckBox(t)
+            b.setChecked(before.get(t, t in wanted))
+            self.type_boxes[t] = b
+            self.types_row.insertWidget(self.types_row.count() - 1, b)
+        shown = self.mode() == "mango" and bool(self.type_boxes)
+        self.types_label.setVisible(shown)
+        for b in self.type_boxes.values():
+            b.setVisible(shown)
+
+    def _legend(self):
+        if self.views.currentIndex() != 1 or not self.all_types:
+            self.legend.hide()
+            return
+        where = "on ManGO" if self.mode() == "mango" else "on this PC"
+        marks = type_marks(self.all_types)
+        parts = [f"<b>{marks[t]}</b> {html.escape(t)}" for t in self.all_types]
+        text = (" &nbsp;·&nbsp; ".join(parts) + f" &nbsp;&nbsp; <span style='color:#2f7d3b'>"
+                f"■</span> {where} &nbsp; <span style='color:#c2c2bc'>□</span> missing. "
+                "Click a cell, a day or an animal to tick it.")
+        if self.other:
+            names = ", ".join(self.other[:6]) + (" …" if len(self.other) > 6 else "")
+            text += (f"<br>{plural(len(self.other), 'folder is', 'folders are')} not named "
+                     f"day_animal and not shown here: {html.escape(names)}")
+        self.legend.setText(text)
+        self.legend.show()
+
+    # --- list and overview ----------------------------------------------------
+    def _view(self, i):
+        self.views.setCurrentIndex(i)
+        self.list_btn.setChecked(i == 0)
+        self.grid_btn.setChecked(i == 1)
+        self._legend()
 
     def _items(self):
         return [self.list.item(i) for i in range(self.list.count())]
@@ -444,25 +523,40 @@ class DownloadPage(JobPage):
         i.setCheckState(Qt.Checked if checked else Qt.Unchecked)
         self.list.addItem(i)
 
+    def _set_ticks(self, keys, on):
+        keys = set(keys)
+        self.list.blockSignals(True)
+        for i in self._items():
+            if i.data(Qt.UserRole) in keys:
+                i.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self.list.blockSignals(False)
+        self._ticks_changed()
+
+    def _grid_toggled(self, keys, on):
+        self._set_ticks(keys, on)
+
+    def _ticks_changed(self):
+        self._count()
+        self.grid.set_ticked(self.chosen())
+
     @staticmethod
     def _parts(name):
         """(day, animal) of a session name such as 261101_XT040."""
         day, _, animal = name.partition("_")
         return day, animal
 
-    def _groups(self):
+    def _tick_menus(self):
         """Fill the 'tick all of an animal / a day' choices from the list."""
-        names = [i.data(Qt.UserRole) for i in self._items()]
+        names = list(self.groups)
         for box, what, values in (
                 (self.animal, "animal", sorted({self._parts(n)[1] for n in names} - {""})),
                 (self.day, "day", sorted({self._parts(n)[0] for n in names} - {""},
                                          reverse=True))):
             box.blockSignals(True)
             box.clear()
-            box.addItem(f"an {what}…" if what == "animal" else f"a {what}…")
+            box.addItem("an animal…" if what == "animal" else "a day…")
             for v in values:
-                n = sum(1 for x in names
-                        if self._parts(x)[1 if what == "animal" else 0] == v)
+                n = sum(1 for x in names if self._parts(x)[1 if what == "animal" else 0] == v)
                 box.addItem(f"{v}  ({n})", v)
             box.setEnabled(bool(values))
             box.blockSignals(False)
@@ -473,10 +567,8 @@ class DownloadPage(JobPage):
         if value is None:
             return
         part = 1 if what == "animal" else 0
-        for i in self._items():
-            if self._parts(i.data(Qt.UserRole))[part] == value:
-                i.setCheckState(Qt.Checked)
-        self._count()
+        self._set_ticks([i.data(Qt.UserRole) for i in self._items()
+                         if self._parts(i.data(Qt.UserRole))[part] == value], True)
 
     def _csv(self):
         path, _ = QFileDialog.getOpenFileName(self, "exp_info CSV", "", "CSV files (*.csv)")
@@ -487,19 +579,25 @@ class DownloadPage(JobPage):
         except (OSError, ValueError, UnicodeDecodeError) as exc:
             QMessageBox.warning(self, "CSV", str(exc))
             return
+        self.list.blockSignals(True)
         for n in names:
-            self._add(n, checked=True)
-        self._groups()
-        self._count()
+            self._add(n, None if n in self.groups else f"{n}   (not found)", True)
+        self.list.blockSignals(False)
+        self._ticks_changed()
 
     def _filter(self, text):
         for i in self._items():
             i.setHidden(text.lower() not in i.text().lower())
+        self.grid.filter(text)
 
     def _tick(self, on):
-        for i in self._items():
-            if not on or not i.isHidden():
-                i.setCheckState(Qt.Checked if on else Qt.Unchecked)
+        if not on:
+            self._set_ticks([i.data(Qt.UserRole) for i in self._items()], False)
+        elif self.views.currentIndex() == 1:
+            self._set_ticks(self.grid.keys_in(), True)
+        else:
+            self._set_ticks([i.data(Qt.UserRole) for i in self._items() if not i.isHidden()],
+                            True)
 
     def chosen(self):
         return [i.data(Qt.UserRole) for i in self._items() if i.checkState() == Qt.Checked]
@@ -510,14 +608,40 @@ class DownloadPage(JobPage):
                  else "No sessions ticked.")
 
     # --- running ------------------------------------------------------------
+    def chosen_types(self):
+        if not self.type_boxes:
+            return list(self.s.download_types)
+        return [t for t, b in self.type_boxes.items() if b.isChecked()]
+
     def params(self):
-        if not self.chosen():
+        keys = self.chosen()
+        if not keys:
             self.progress.end("warn", "Tick at least one session.")
             return None
         if not self.target.text():
             self.progress.end("warn", "Choose where to save the files.")
             return None
-        self.last = {"sessions": self.chosen(), "target": self.target.text()}
+        if self.mode() == "local":
+            names = []
+            for key in keys:
+                per = self.groups.get(key, {key: [key]})
+                names += [f for folders in per.values() for f in folders]
+            self.last = {"sessions": sorted(set(names)), "target": self.target.text()}
+            return self.last
+        types = self.chosen_types()
+        if not types:
+            self.progress.end("warn", "Tick at least one file type.")
+            return None
+        folders = []
+        for key in keys:
+            per = self.groups.get(key)
+            for t in types:
+                # a session from a CSV that ManGO did not list: asked for, reported missing
+                folders += [[t, f] for f in (per.get(t, []) if per else [key])]
+        if set(types) != set(self.s.download_types):
+            self.s.download_types = types           # next time, the same types
+            config.save(self.s)
+        self.last = {"sessions": keys, "folders": folders, "target": self.target.text()}
         return self.last
 
     def attach(self, run):
