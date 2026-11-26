@@ -168,8 +168,13 @@ class MainWindow(QMainWindow):
         names = {"upload": "Uploading", "download": "Downloading",
                  "scratch_copy": "Copying to scratch", "cleanup_check": "Checking",
                  "cleanup_delete": "Cleaning up"}
+        previews = {"upload": "Previewing an upload", "download": "Previewing a download",
+                    "scratch_copy": "Previewing a copy"}
         c = self.queue.current
-        text = f"▶ {names.get(c.kind, '')}" if c else ""
+        if c and c.params.get("preview"):
+            text = f"▶ {previews.get(c.kind, 'Previewing')}"
+        else:
+            text = f"▶ {names.get(c.kind, '')}" if c else ""
         if self.queue.waiting:
             text += f" ({len(self.queue.waiting)} waiting)"
         set_look(self.running, "warn", text)

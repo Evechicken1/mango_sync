@@ -3,8 +3,9 @@
 import html
 import os
 import re
+import time
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView,
@@ -27,6 +28,7 @@ QListWidget#nav::item { padding: 10px 16px; border-radius: 6px; margin: 1px 8px;
 QListWidget#nav::item:hover { background: #f2f0ec; }
 QListWidget#nav::item:selected { background: #fdeedd; color: #9a4b00; }
 QLabel#title { font-size: 17pt; font-weight: 600; }
+QLabel#runtitle { font-size: 11pt; font-weight: 600; padding-top: 4px; }
 QLabel#hint, QLabel#small { color: #666a71; }
 QLabel#small { font-size: 9pt; }
 QLabel#ok { color: #2f7d3b; } QLabel#bad { color: #b3261e; } QLabel#warn { color: #8a5a00; }
@@ -108,6 +110,16 @@ def duration(seconds):
     if s < 60:
         return f"{s} s"
     return f"{s // 60} min" if s < 3600 else f"{s // 3600} h {s % 3600 // 60} min"
+
+
+def elapsed(seconds):
+    """A clock that visibly moves: 45 s, 3 min 07 s, 1 h 02 min."""
+    s = int(seconds)
+    if s < 60:
+        return f"{s} s"
+    if s < 3600:
+        return f"{s // 60} min {s % 60:02d} s"
+    return f"{s // 3600} h {s % 3600 // 60:02d} min"
 
 
 def label(text="", name="", wrap=True):
@@ -547,6 +559,13 @@ class Progress(QWidget):
 
     def __init__(self):
         super().__init__()
+        # what is running (e.g. "Preview of the upload ... · nothing is sent") and for how long
+        self.title = label("", "runtitle", True)
+        self.title.setTextFormat(Qt.RichText)
+        self.title.hide()
+        self.what, self.started = "", None
+        self.clock = QTimer(self)
+        self.clock.timeout.connect(self._show_title)
         self.text, self.file = label("", "", False), label("", "small", False)
         self.file.setTextFormat(Qt.RichText)
         self.note = label("", "warn", False)
@@ -560,6 +579,7 @@ class Progress(QWidget):
         self.box.setSpacing(3)
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
+        v.addWidget(self.title)
         v.addWidget(self.text)
         v.addWidget(self.busy)
         v.addLayout(self.box)
@@ -574,10 +594,15 @@ class Progress(QWidget):
             s.remove()
         self.steps, self.current = [], None
 
-    def begin(self, text):
-        """A new run starts (or waits for another one)."""
+    def begin(self, text, what=""):
+        """A new run starts (or waits for another one). what: a title saying what
+        runs; it stays above the steps, with the time it has been running."""
         self._clear()
         self.show()
+        self.what, self.started = what, time.monotonic()
+        self._show_title()
+        if what:
+            self.clock.start(1000)
         self.running, self.samples = True, []
         set_look(self.text, "", text)
         self.text.show()
@@ -595,11 +620,25 @@ class Progress(QWidget):
         self.note.hide()
         set_look(self.text, look, text)
         self.text.show()
+        self.clock.stop()
         if not self.running:
             self._clear()           # a message before any run: no old steps under it
-        elif self.current is not None and self.current.state == "active":
-            self.current.set("stopped")
+            self.title.hide()
+        else:
+            self._show_title(done=True)
+            if self.current is not None and self.current.state == "active":
+                self.current.set("stopped")
         self.running = False
+
+    def _show_title(self, done=False):
+        if not self.what:
+            self.title.hide()
+            return
+        took = elapsed(time.monotonic() - self.started)
+        self.title.setText(f"{html.escape(self.what)}<span style='color:#666a71; "
+                           f"font-weight:400'>&nbsp; · &nbsp;"
+                           f"{'took' if done else 'running for'} {took}</span>")
+        self.title.show()
 
     def complete(self):
         """The run reached its end: every step is done."""

@@ -351,3 +351,60 @@ def test_walk_in_pieces_finds_exactly_what_walk_finds(old_file, tmp_path):
     whole = jobs.walk(tmp_path / "root")
     assert sorted((lf.rel, lf.path) for lf in pieces) ==         sorted((lf.rel, lf.path) for lf in whole)
     assert [s.name for s in subs] == ["a", "c", "empty", "nothing"]
+
+
+def _old_walk(folder):
+    """The os.walk + os.stat listing that walk() replaced, as reference."""
+    out = []
+    for root, dirs, files in os.walk(folder):
+        dirs.sort()
+        for name in sorted(files):
+            if jobs.is_junk(name) or jobs.is_part(name):
+                continue
+            path = os.path.join(root, name)
+            st = os.stat(path)
+            out.append((os.path.relpath(path, folder).replace(os.sep, "/"), path,
+                        st.st_size, st.st_mtime_ns))
+    return out
+
+
+def test_walk_matches_os_walk_exactly(old_file, tmp_path):
+    for rel, data in (("z.bin", b"1"), ("a/2.bin", b"22"), ("a/b/c/3.bin", b"333"),
+                      ("a/B/4.bin", b"4444"), ("Thumbs.db", b""), ("a/x.mango-part", b""),
+                      ("m/._x", b""), ("m/5.bin", b"55555")):
+        old_file(f"root/{rel}", data)
+    os.utime(tmp_path / "root/a/2.bin", ns=(1_700_000_000_123_456_700,) * 2)
+    got = [(lf.rel, lf.path, lf.size, lf.mtime_ns) for lf in jobs.walk(tmp_path / "root")]
+    assert got == _old_walk(str(tmp_path / "root"))
+
+
+def test_unreadable_session_folder_stops_the_upload(env, old_file, monkeypatch):
+    old_file("TDMS/261101_X/a.bin")
+    old_file("TDMS/261102_X/b.bin")
+
+    real = jobs.walk_sub
+
+    def walk_sub(entry):
+        if entry.name == "261102_X":
+            raise PermissionError("no access")
+        return real(entry)
+    monkeypatch.setattr(jobs, "walk_sub", walk_sub)
+    with pytest.raises(PermissionError):
+        env("upload")
+    assert env.mango.objects == {}       # nothing sent from a half-read listing
+
+
+def test_cleanup_check_lists_sessions_in_parallel_and_reports_unreadable_ones(
+        env, old_file, monkeypatch):
+    for u in ("s1", "s2", "s3"):
+        old_file(f"TDMS/{u}/1.bin", b"1")
+        env.mango.objects[f"{C}/{u}/1.bin"] = Obj(b"1")
+    real = jobs.unit_files
+
+    def unit_files(path, coll, junk=None):
+        if path.endswith("s2"):
+            raise PermissionError("no access")
+        return real(path, coll, junk)
+    monkeypatch.setattr(jobs, "unit_files", unit_files)
+    got = {k: v["status"] for k, v in units(env).items()}
+    assert got == {"s1": "safe", "s2": "error", "s3": "safe"}

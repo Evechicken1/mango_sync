@@ -21,6 +21,37 @@ from .widgets import (
 )
 
 
+def job_title(kind, params):
+    """What a run does, in words, for above its progress bars."""
+    p = params or {}
+    n = len(p.get("replace") or [])
+    if kind == "upload":
+        if n:
+            return f"Replacing {plural(n, 'file', 'files')} on ManGO"
+        src = "the scratch drive" if p.get("source") == "scratch" else "this PC"
+        if p.get("preview"):
+            return f"Preview of the upload from {src} to ManGO · nothing is sent"
+        return f"Uploading from {src} to ManGO"
+    if kind == "download":
+        if n:
+            return f"Replacing {plural(n, 'file', 'files')} on this PC"
+        if p.get("preview"):
+            return "Preview of the download from ManGO · nothing is downloaded"
+        return f"Downloading {plural(len(p.get('sessions', [])), 'session', 'sessions')}"
+    if kind == "scratch_copy":
+        if n:
+            return f"Replacing {plural(n, 'file', 'files')} on the scratch drive"
+        if p.get("preview"):
+            return "Preview of the copy to the scratch drive · nothing is copied"
+        return f"Copying {plural(len(p.get('days', [])), 'day', 'days')} to the scratch drive"
+    if kind == "cleanup_check":
+        where = "the scratch drive" if p.get("where") == "scratch" else "this PC"
+        return f"Checking what can safely be deleted from {where} · nothing is deleted"
+    if kind == "cleanup_delete":
+        return f"Deleting {plural(len(p.get('paths', [])), 'session', 'sessions')}"
+    return ""
+
+
 class Page(QWidget):
     def __init__(self, win, title, hint):
         super().__init__()
@@ -80,7 +111,8 @@ class JobPage(Page):
         self.job.event.connect(self.on_event)
         self.job.finished.connect(self.on_finished)
         self.progress.begin("Starting" if self.win.queue.current is None
-                            else "Waiting for the other transfer to finish")
+                            else "Waiting for the other transfer to finish",
+                            job_title(kind, params))
         self.win.queue.add(self.job)
         self.buttons()
 
