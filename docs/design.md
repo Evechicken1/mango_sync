@@ -21,6 +21,13 @@ share only settings, the ManGO login and the local hash cache.
 5. **Files changed in the last 2 minutes are left alone:** they may still be
    recording.
 
+## Scratch drive and ManGO
+
+Upload (source `scratch`) and Clean up (where `scratch`) share one mapping,
+`jobs.cleanup_places`: `<scratch>/raw_data/<x>` <-> `<server root>/raw/<x>` and
+`<scratch>/preprocessed_data/<x>` <-> `<server root>/preprocessed/<x>`. Change it in one
+place only, or Clean up would look for uploads where Upload did not put them.
+
 ## Network drops
 
 `core/transfer.py` writes 4 MB blocks on one stream and records how far the server

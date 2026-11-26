@@ -67,6 +67,47 @@ def test_upload_new_identical_conflict_busy(env, old_file, tmp_path):
     assert env.mango.trash[C + "/261101_X/c.bin"].data == b"z"
 
 
+def test_upload_from_scratch(env, old_file, tmp_path):
+    root = "/gbiomed/home/LAB/Data"
+    old_file("scratch/raw_data/FLIR/261101_X/a.bin", b"a")
+    old_file("scratch/raw_data/FLIR/261101_X/sub/b.bin", b"b")
+    old_file("scratch/preprocessed_data/kilosort/261101_X/c.bin", b"c")
+    old_file("scratch/preprocessed_data/other/d.bin", b"d")
+    old_file("scratch/loose.bin")                   # not in raw_data / preprocessed_data
+    old_file("TDMS/261101_X/e.bin", b"e")            # this PC: not part of a scratch upload
+    places = dict(jobs.upload_places(env.settings, "scratch"))
+    assert places == {
+        str(tmp_path / "scratch/raw_data/FLIR"): root + "/raw/FLIR",
+        str(tmp_path / "scratch/preprocessed_data/kilosort"): root + "/preprocessed/kilosort",
+        str(tmp_path / "scratch/preprocessed_data/other"): root + "/preprocessed/other"}
+    chosen = [str(tmp_path / "scratch/raw_data/FLIR"),
+              str(tmp_path / "scratch/preprocessed_data/kilosort")]
+    assert st(env("upload", source="scratch", folders=chosen, preview=True)) == {
+        "a.bin": "new", "b.bin": "new", "c.bin": "new"}
+    assert env.mango.objects == {}
+    assert st(env("upload", source="scratch", folders=chosen)) == {
+        "a.bin": "uploaded", "b.bin": "uploaded", "c.bin": "uploaded"}
+    assert sorted(env.mango.objects) == [
+        root + "/preprocessed/kilosort/261101_X/c.bin",
+        root + "/raw/FLIR/261101_X/a.bin", root + "/raw/FLIR/261101_X/sub/b.bin"]
+    # what was sent is exactly what Clean up then finds safe on the scratch drive
+    env("cleanup_check", where="scratch")
+    got = {(u["label"], u["name"]): u["status"]
+           for e in env.events if e["type"] == "units" for u in e["units"]}
+    assert got[("raw_data/FLIR", "261101_X")] == "safe"
+    assert got[("preprocessed_data/kilosort", "261101_X")] == "safe"
+    assert st(env("upload", source="scratch", folders=chosen)) == {
+        "a.bin": "identical", "b.bin": "identical", "c.bin": "identical"}
+
+
+def test_upload_from_scratch_needs_the_drive(env, tmp_path):
+    env.settings.scratch_root = str(tmp_path / "unplugged")
+    with pytest.raises(FileNotFoundError):
+        env("upload", source="scratch")
+    with pytest.raises(ValueError):
+        env("upload", source="elsewhere")
+
+
 def test_one_bad_file_does_not_stop_the_rest(env, old_file):
     old_file("TDMS/a.bin")
     old_file("TDMS/b.bin")

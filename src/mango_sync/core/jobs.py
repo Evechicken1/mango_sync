@@ -195,22 +195,41 @@ def _error(ctx, path, exc):
 # --------------------------------------------------------------------------
 # Upload
 # --------------------------------------------------------------------------
-def upload(ctx, folders=None, preview=False, replace=None, **_):
-    """folders: local paths to include (None = all). replace: [[local, remote]]
-    that a person approved; then only those are uploaded."""
+def upload_places(settings, source="local"):
+    """[(folder on disk, collection)] that Upload can send.
+
+    "local": the folders set up for this PC. "scratch": every folder in the
+    scratch drive's raw_data and preprocessed_data, mapped as Clean up checks them
+    (raw_data/<x> -> <server root>/raw/<x>, preprocessed_data/<x> -> .../preprocessed/<x>).
+    """
+    if source == "scratch":
+        if not settings.scratch_root or not os.path.isdir(settings.scratch_root):
+            raise FileNotFoundError(f"Scratch drive not connected: {settings.scratch_root}")
+        return [(folder, coll) for _, folder, coll in cleanup_places(settings, "scratch")]
+    if source != "local":
+        raise ValueError(f"unknown upload source: {source}")
+    return [(f.local, f.collection) for f in settings.folders]
+
+
+def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
+    """folders: paths on disk to include (None = all of `source`). source: "local"
+    or "scratch" (see upload_places). replace: [[local, remote]] that a person
+    approved; then only those are uploaded."""
     if replace:
         return _replace(ctx, replace)
+    if folders is not None:
+        wanted = {os.path.normcase(os.path.abspath(p)) for p in folders}
     new, check = [], []
-    for f in ctx.settings.folders:
-        if folders is not None and f.local not in folders:
+    for local, collection in upload_places(ctx.settings, source):
+        if folders is not None and os.path.normcase(os.path.abspath(local)) not in wanted:
             continue
-        ctx.emit("phase", text=f"Comparing {f.local} with ManGO")
-        if not os.path.isdir(f.local):
-            ctx.result("error", f.local, reason="folder not found on this PC")
+        ctx.emit("phase", text=f"Comparing {local} with ManGO")
+        if not os.path.isdir(local):
+            ctx.result("error", local, reason="folder not found")
             continue
-        index = server_index(ctx.conn, f.collection)
-        for lf in walk(f.local):
-            remote, reps = f"{f.collection}/{lf.rel}", index.get(lf.rel, [])
+        index = server_index(ctx.conn, collection)
+        for lf in walk(local):
+            remote, reps = f"{collection}/{lf.rel}", index.get(lf.rel, [])
             if lf.busy:
                 ctx.result("busy", lf.path)
             elif not reps:

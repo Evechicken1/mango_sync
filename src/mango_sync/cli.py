@@ -38,6 +38,10 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="mango-sync", description=__doc__)
     sub = p.add_subparsers(dest="kind", required=True)
     a = sub.add_parser("upload", help="upload new files of the configured folders")
+    a.add_argument("--from", dest="source", choices=["local", "scratch"], default="local",
+                   help="this PC's folders (default) or the scratch drive")
+    a.add_argument("folders", nargs="*",
+                   help="only these folders (default: all of --from)")
     a.add_argument("--preview", action="store_true")
     a = sub.add_parser("download", help="download the sessions of an exp_info CSV")
     a.add_argument("csv")
@@ -63,7 +67,8 @@ def main(argv=None):
     elif kind == "check":
         kind, params = "cleanup_check", {"where": args.where}
     elif kind == "upload":
-        params = {"preview": args.preview}
+        params = {"preview": args.preview, "source": args.source,
+                  "folders": args.folders or None}
     if config.load() is None:
         sys.exit("Start ManGO Sync once and complete the setup first.")
     job = {"kind": kind, "params": params}

@@ -149,33 +149,54 @@ class UploadPage(JobPage):
     def __init__(self, win):
         super().__init__(win, "Upload", "Sends new files to ManGO and checks each one. Files "
                          "already there are never replaced without asking you.")
+        self.source = QComboBox()
+        self.source.addItem("This PC", "local")
+        self.source.addItem("Scratch drive", "scratch")
+        self.source.currentIndexChanged.connect(lambda _: self.refresh(force=True))
+        self.controls.addLayout(row(label("From", wrap=False), self.source,
+                                    button("Refresh", lambda: self.refresh(force=True),
+                                           "link"), stretch=True))
         self.boxes = QVBoxLayout()
         self.controls.addLayout(self.boxes)
-        self.empty = label("No upload folders are set up on this PC.", "warn")
+        self.empty = label("", "warn")
         self.controls.addWidget(self.empty)
 
-    def refresh(self):
-        wanted = [(f.local, f.collection) for f in self.s.folders]
-        if getattr(self, "shown", None) == wanted:
+    def refresh(self, force=False):
+        source = self.source.currentData()
+        try:
+            wanted = jobs.upload_places(self.s, source)
+            problem = ""
+        except OSError as exc:
+            wanted, problem = [], str(exc)
+        key = (source, wanted)
+        if not force and getattr(self, "shown", None) == key:
             return
-        self.shown = wanted
+        ticked = {b.property("local") for b in self._boxes() if b.isChecked()}
+        self.shown = key
         while self.boxes.count():
             self.boxes.takeAt(0).widget().deleteLater()
         for local, coll in wanted:
             b = QCheckBox(f"{local}   →   {coll}")
             b.setProperty("local", local)
-            b.setChecked(True)
+            # this PC: everything by default; the shared scratch drive: only what is ticked
+            b.setChecked(source == "local" or local in ticked)
             self.boxes.addWidget(b)
-        self.empty.setVisible(not wanted)
+        if not wanted:
+            problem = problem or (
+                "No upload folders are set up on this PC." if source == "local" else
+                "No folders in raw_data or preprocessed_data on the scratch drive.")
+        self.empty.setText(problem)
+        self.empty.setVisible(bool(problem))
+
+    def _boxes(self):
+        return [self.boxes.itemAt(i).widget() for i in range(self.boxes.count())]
 
     def params(self):
-        chosen = [b.property("local") for b in
-                  (self.boxes.itemAt(i).widget() for i in range(self.boxes.count()))
-                  if b.isChecked()]
+        chosen = [b.property("local") for b in self._boxes() if b.isChecked()]
         if not chosen:
             self.progress.end("warn", "Tick at least one folder.")
             return None
-        return {"folders": chosen}
+        return {"folders": chosen, "source": self.source.currentData()}
 
     def replace(self, chosen):
         self.launch("upload", {"replace": [[c["path"], c["remote"]] for c in chosen]})

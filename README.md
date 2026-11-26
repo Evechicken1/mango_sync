@@ -37,12 +37,17 @@ They work separately; use only what you need.
 
 | Page | What it does | Needs ManGO login |
 |---|---|---|
-| Upload | Sends new files and checks each one | yes |
+| Upload | Sends new files from this PC or the scratch drive and checks each one | yes |
 | Download | Gets sessions you tick, or those in an `exp_info` CSV | yes |
 | Scratch copy | Copies recording days to the scratch drive | no |
 | Clean up | Deletes what is safely on ManGO, from this PC or from scratch | yes |
 
 **Preview** shows what would happen and changes nothing.
+
+**Upload from the scratch drive:** set *From* to *Scratch drive* and tick the folders to
+send. `raw_data\<folder>` goes to `raw/<folder>` on ManGO and `preprocessed_data\<folder>`
+to `preprocessed/<folder>`, the same places Clean up checks. Nothing is ticked at first,
+because the scratch drive is shared: use **Preview** to see what would be sent.
 
 Make the scratch copy before you clean up: once a session is deleted from this PC, it can
 only come from ManGO.
@@ -80,6 +85,7 @@ For scheduled tasks, after the setup was completed once:
 ```
 .venv\Scripts\mango-sync upload --preview
 .venv\Scripts\mango-sync upload
+.venv\Scripts\mango-sync upload --from scratch --preview Z:\haesler_scratch\preprocessed_data\kilosort
 .venv\Scripts\mango-sync scratch 261101 261102
 .venv\Scripts\mango-sync download D:\exp_info.csv --target D:\raw_data
 .venv\Scripts\mango-sync check local
