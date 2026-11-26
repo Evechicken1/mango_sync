@@ -551,7 +551,7 @@ class Progress(QWidget):
         self.file.setTextFormat(Qt.RichText)
         self.note = label("", "warn", False)
         self.note.hide()
-        self._shown_name = ""
+        self._shown_name, self._fkey, self._fsamples = "", None, []
         self.busy = QProgressBar()          # moves until the first step starts
         self.busy.setTextVisible(False)
         self.busy.setFixedHeight(8)
@@ -585,7 +585,7 @@ class Progress(QWidget):
         self.file.setText("")
         self.file.show()
         self.note.hide()
-        self._shown_name = ""
+        self._shown_name, self._fkey, self._fsamples = "", None, []
 
     def end(self, look, text):
         """Show the outcome. The steps of the run that just ended stay visible."""
@@ -641,21 +641,31 @@ class Progress(QWidget):
             set_look(self.text, "warn", "Connection lost. Waiting for it to return "
                      f"(pausing after {duration(e['seconds_left'])})…")
             self.text.show()
-            self.samples = []
+            self.samples, self._fsamples = [], []
         elif kind == "progress" and self.current is not None:
             if e["total"]:
                 self._progress(self.current, e, now)
-            self._file_line(e)
+            self._file_line(e, now)
 
     # files at least this large get their own numbers on the file line
     BIG = 50 * 1024 * 1024
 
-    def _file_line(self, e):
-        """The exact file being worked on, what happens to it, and how far it is."""
+    @staticmethod
+    def _speed(samples, now, value, window, after):
+        """Add (now, value) to samples; bytes per second over the last `window`
+        seconds once `after` seconds are covered, else None."""
+        samples[:] = [s for s in samples if now - s[0] < window] + [(now, value)]
+        (t0, d0), (t1, d1) = samples[0], samples[-1]
+        return (d1 - d0) / (t1 - t0) if t1 - t0 >= after and d1 > d0 else None
+
+    def _file_line(self, e, now):
+        """The exact file being worked on, what happens to it, how far it is and how fast."""
         name = e.get("name") or ""
         if name != self._shown_name:
             self._shown_name = name
             self.note.hide()                # notes are about the previous file
+        if (name, e.get("stage")) != self._fkey:
+            self._fkey, self._fsamples = (name, e.get("stage")), []
         if not name:
             self.file.setText("")
             return
@@ -671,6 +681,10 @@ class Progress(QWidget):
             done = max(0, min(done, total))
             line += (f" &nbsp;·&nbsp; {human(done)} of {human(total)}"
                      f" ({100 * done / total:.0f}%)")
+            speed = self._speed(self._fsamples, now, done, 10, 1)
+            if speed:
+                line += (f" &nbsp;·&nbsp; <b>{human(speed)}/s</b>, about "
+                         f"{duration((total - done) / speed)} left")
         elif total:
             line += f" &nbsp;·&nbsp; {human(total)}"
         if folder:
@@ -687,11 +701,9 @@ class Progress(QWidget):
             info = f"{done} of {total} {unit}"
             step.final = f"{total} {unit}"
         else:
-            self.samples = [s for s in self.samples if now - s[0] < 20] + [(now, done)]
             info = f"{human(done)} of {human(total)}"
             step.final = human(total)
-            (t0, d0), (t1, d1) = self.samples[0], self.samples[-1]
-            if t1 - t0 > 2 and d1 > d0:
-                speed = (d1 - d0) / (t1 - t0)
+            speed = self._speed(self.samples, now, done, 20, 2)
+            if speed:
                 info += f", {human(speed)}/s, about {duration((total - done) / speed)} left"
         step.set(step.state, info)
