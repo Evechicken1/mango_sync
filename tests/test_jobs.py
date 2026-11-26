@@ -384,10 +384,10 @@ def test_unreadable_session_folder_stops_the_upload(env, old_file, monkeypatch):
 
     real = jobs.walk_sub
 
-    def walk_sub(entry):
+    def walk_sub(entry, skipped=None):
         if entry.name == "261102_X":
             raise PermissionError("no access")
-        return real(entry)
+        return real(entry, skipped)
     monkeypatch.setattr(jobs, "walk_sub", walk_sub)
     with pytest.raises(PermissionError):
         env("upload")
@@ -408,3 +408,22 @@ def test_cleanup_check_lists_sessions_in_parallel_and_reports_unreadable_ones(
     monkeypatch.setattr(jobs, "unit_files", unit_files)
     got = {k: v["status"] for k, v in units(env).items()}
     assert got == {"s1": "safe", "s2": "error", "s3": "safe"}
+
+
+def test_phy_cache_folders_are_skipped_and_reported(env, old_file, tmp_path):
+    old_file("TDMS/261101_X/imec0_ks4/spike_times.npy", b"s")
+    old_file("TDMS/261101_X/imec0_ks4/.phy/memcache/a/output.pkl", b"c")
+    old_file("TDMS/261101_X/imec0_ks4/.phy/spikes_per_cluster.pkl", b"c")
+    old_file("TDMS/.phy/top.pkl", b"c")
+    res = env("upload")
+    assert sorted(env.mango.objects) == [C + "/261101_X/imec0_ks4/spike_times.npy"]
+    skipped = sorted(e["path"] for e in env.events
+                     if e["type"] == "result" and e["status"] == "skipped")
+    assert skipped == sorted([str(tmp_path / "TDMS" / ".phy"),
+                              str(tmp_path / "TDMS/261101_X/imec0_ks4/.phy")])
+    assert res["spike_times.npy"]["status"] == "uploaded"
+    # Clean up judges the session without its cache, and leaves the cache on disk
+    assert units(env)["261101_X"]["status"] == "safe"
+    env("cleanup_delete", where="local", paths=[str(tmp_path / "TDMS/261101_X")])
+    assert not (tmp_path / "TDMS/261101_X/imec0_ks4/spike_times.npy").exists()
+    assert (tmp_path / "TDMS/261101_X/imec0_ks4/.phy/spikes_per_cluster.pkl").exists()

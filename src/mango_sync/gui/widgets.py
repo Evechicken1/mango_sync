@@ -89,7 +89,7 @@ STATUS = {
     "recycled": ("In Recycle Bin", "#2f7d3b"), "deleted": ("Deleted", "#2f7d3b"),
     "safe": ("Safe on ManGO", "#2f7d3b"), "incomplete": ("Incomplete on ManGO", "#8a5a00"),
     "not uploaded": ("Not uploaded", "#b3261e"), "differs": ("Differs", "#b3261e"),
-    "empty": ("Empty", "#666a71"),
+    "empty": ("Empty", "#666a71"), "skipped": ("Skipped", "#666a71"),
 }
 
 

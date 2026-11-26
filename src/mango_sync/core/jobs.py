@@ -25,12 +25,18 @@ from .transfer import (
 from .verify import HashCache, Verifier, checksum_equal, hash_file, same_content
 
 JUNK = {".ds_store", "thumbs.db", "desktop.ini"}
+# folders that are never transferred: phy's cache (rebuilt by phy; thousands of tiny files)
+SKIP_DIRS = {".phy"}
 BUSY_SECONDS = 120       # changed more recently than this: may still be recording
 # stages in which the step's byte count is this file's progress ("" = not said yet)
 TRANSFER_STAGES = {"", "sending", "receiving", "copying"}
 # session folders listed at once: a network drive answers slowly, but in parallel
 # (measured on the lab's scratch drive: 1.6 ms per file with 8, 2.9 ms with 1)
 LIST_THREADS = 8
+
+
+def is_skipped_dir(name):
+    return name.lower() in SKIP_DIRS
 
 
 def is_junk(name):
@@ -140,8 +146,9 @@ class LocalFile:
         return time.time() - self.mtime < BUSY_SECONDS
 
 
-def walk(folder, junk=None):
+def walk(folder, junk=None, skipped=None):
     """Every file below folder as LocalFile, sorted; junk paths go into `junk`.
+    Folders in SKIP_DIRS are not entered; their paths go into `skipped`.
 
     Like os.walk (files of a folder first, then its subfolders by name; links to
     folders are not followed), but size and date come with the folder listing:
@@ -153,7 +160,10 @@ def walk(folder, junk=None):
         # an unreadable folder raises: it must not look like an empty one
         for e in sorted(os.scandir(path), key=lambda e: e.name):
             if e.is_dir():
-                if not e.is_symlink():
+                if is_skipped_dir(e.name):
+                    if skipped is not None:
+                        skipped.append(e.path)
+                elif not e.is_symlink():
                     dirs.append(e)
             else:
                 files.append(e)
@@ -184,22 +194,25 @@ def list_parallel(fn, items):
         pool.shutdown(wait=False, cancel_futures=True)
 
 
-def walk_top(folder):
+def walk_top(folder, skipped=None):
     """walk(folder) in pieces: (loose files, subfolder entries). The loose files are
     listed; each subfolder is listed later with walk_sub, so a long listing can
     show progress per session folder. Together they give exactly walk(folder)."""
     loose, subs = [], []
     for e in sorted(os.scandir(folder), key=lambda e: e.name):
         if e.is_dir():
-            if not e.is_symlink():      # os.walk does not descend into links either
+            if is_skipped_dir(e.name):
+                if skipped is not None:
+                    skipped.append(e.path)
+            elif not e.is_symlink():    # os.walk does not descend into links either
                 subs.append(e)
         elif not is_junk(e.name) and not is_part(e.name):
             loose.append(LocalFile(e.name, e.path, e.stat()))
     return loose, subs
 
 
-def walk_sub(entry):
-    files = walk(entry.path)
+def walk_sub(entry, skipped=None):
+    files = walk(entry.path, skipped=skipped)
     for lf in files:
         lf.rel = f"{entry.name}/{lf.rel}"
     return files
@@ -342,7 +355,8 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
         ctx.steps("Comparing with ManGO", "Uploading",
                   "Checking files that were already on ManGO")
     ctx.step(0)
-    tops = {local: walk_top(local) for local, _ in places if os.path.isdir(local)}
+    skipped = []            # .phy folders (list.append is safe from the listing threads)
+    tops = {local: walk_top(local, skipped) for local, _ in places if os.path.isdir(local)}
     # units: per folder one question to ManGO, its loose files, and each subfolder
     listing = Listing(ctx, sum(2 + len(subs) for _, subs in tops.values())
                       + len(places) - len(tops))
@@ -359,7 +373,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
 
         def pieces():
             yield local, loose
-            for sub, files, error in list_parallel(walk_sub, subs):
+            for sub, files, error in list_parallel(lambda e: walk_sub(e, skipped), subs):
                 if error:
                     raise error     # an unreadable folder must not look like an empty one
                 yield sub.path, files
@@ -373,6 +387,8 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
                 else:
                     check.append((lf, remote, reps))
             listing.tick(path, len(files))
+    for path in sorted(skipped):
+        ctx.result("skipped", path, reason="phy cache, not uploaded")
 
     if preview:
         for lf, remote in new:

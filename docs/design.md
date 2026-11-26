@@ -21,6 +21,10 @@ share only settings, the ManGO login and the local hash cache.
 5. **Files changed in the last 2 minutes are left alone:** they may still be
    recording.
 
+6. **`.phy` folders are never transferred** (`jobs.SKIP_DIRS`): phy's cache, rebuilt
+   by phy, often thousands of tiny files per session. Upload reports each one as
+   *skipped*; Clean up judges a session without it and leaves it on disk.
+
 ## Scratch drive and ManGO
 
 Upload (source `scratch`) and Clean up (where `scratch`) share one mapping,

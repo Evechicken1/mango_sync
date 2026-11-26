@@ -64,6 +64,8 @@ only come from ManGO.
   session fails, the whole session stays. This PC's disks use the Recycle Bin. The scratch
   drive has none, so there you type DELETE.
 - **Files changed in the last two minutes are skipped**, because they may still be recording.
+- **`.phy` folders (phy's cache) are never uploaded.** phy rebuilds them; they are listed
+  as *Skipped*. Clean up leaves them on disk.
 
 Checking makes ManGO read every uploaded file back, so a large upload takes somewhat longer.
 
