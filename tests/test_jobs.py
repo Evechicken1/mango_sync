@@ -305,3 +305,33 @@ def test_every_step_is_announced_and_reports_progress(env, old_file):
         env(kind, **params)
         names = next(e["names"] for e in env.events if e["type"] == "steps")
         assert all(names[e["step"]] == e["text"] for e in env.events if e["type"] == "phase")
+
+
+def _stages(events):
+    """[(file name, stage)] in order, without repeats."""
+    out = []
+    for e in events:
+        if e["type"] == "progress" and e.get("stage"):
+            key = (os.path.basename(e["name"]), e["stage"])
+            if not out or out[-1] != key:
+                out.append(key)
+    return out
+
+
+def test_the_window_is_told_which_file_and_what_happens_to_it(env, old_file, tmp_path):
+    old_file("TDMS/261101_X/big.bin", b"x" * 300_000)
+    env("upload")
+    assert _stages(env.events) == [
+        ("big.bin", "sending"), ("big.bin", "checking: reading it on this PC"),
+        ("big.bin", "checking: ManGO re-reads its copy")]
+    reading = [e for e in env.events if e["type"] == "progress"
+               and e.get("stage") == "checking: reading it on this PC"]
+    assert reading[-1]["file_total"] == 300_000
+    sent = [e for e in env.events if e["type"] == "progress" and e.get("stage") == "sending"]
+    assert {e["file_total"] for e in sent} == {300_000}
+    server = [e for e in env.events if e["type"] == "progress"
+              and e.get("stage") == "checking: ManGO re-reads its copy"]
+    assert all(e["file_done"] is None for e in server)  # no count ManGO cannot give
+    env("download", sessions=["261101_X"], target=str(tmp_path / "dl2"))
+    assert _stages(env.events) == [
+        ("big.bin", "receiving"), ("big.bin", "checking: reading it on this PC")]

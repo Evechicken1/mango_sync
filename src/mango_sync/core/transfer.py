@@ -12,7 +12,7 @@ import uuid
 
 from .config import state_dir, write_json
 from .connection import is_network_error
-from .verify import checksum_equal, hash_file, same_content
+from .verify import checksum_equal, hash_file, no_stage, same_content
 
 BLOCK = 4 * 1024 * 1024
 REWIND = 64 * 1024 * 1024        # re-sent after a drop
@@ -90,10 +90,11 @@ def _close_quietly(handle):
 # Upload
 # --------------------------------------------------------------------------
 class Uploader:
-    def __init__(self, conn, verifier, journal, on_bytes=None, on_note=None):
+    def __init__(self, conn, verifier, journal, on_bytes=None, on_note=None, on_stage=None):
         self.conn, self.verifier, self.journal = conn, verifier, journal
         self.on_bytes = on_bytes or (lambda n: None)    # may be negative (re-sending)
         self.on_note = on_note or (lambda text: None)
+        self.on_stage = on_stage or no_stage            # what happens to the file now
 
     def upload(self, local, remote, replace=False):
         """Upload one file. Raises Conflict if `remote` already exists (unless
@@ -102,6 +103,7 @@ class Uploader:
             raise Conflict("ManGO already has a file with this name")
         size, mtime = _stamp(local)
         for attempt in (1, 2):
+            self.on_stage("sending")
             part = self._send(local, remote, size, mtime)
             if _stamp(local) != (size, mtime):
                 self._remove_part(part)
@@ -244,10 +246,11 @@ class Uploader:
 # Download
 # --------------------------------------------------------------------------
 class Downloader:
-    def __init__(self, conn, verifier, journal, on_bytes=None, on_note=None):
+    def __init__(self, conn, verifier, journal, on_bytes=None, on_note=None, on_stage=None):
         self.conn, self.verifier, self.journal = conn, verifier, journal
         self.on_bytes = on_bytes or (lambda n: None)
         self.on_note = on_note or (lambda text: None)
+        self.on_stage = on_stage or no_stage
 
     def download(self, remote, local, replace=False):
         if os.path.exists(local) and not replace:
@@ -262,8 +265,10 @@ class Downloader:
                 if os.path.exists(part):
                     os.remove(part)
                 self.journal.set(key, mark)
+            self.on_stage("receiving")
             self._fetch(remote, part, size)
-            if checksum_equal(want, hash_file(part)):
+            got = hash_file(part, on_bytes=self.on_stage("checking: reading it on this PC", size))
+            if checksum_equal(want, got):
                 os.replace(part, local)
                 self.journal.done(key)
                 return
@@ -315,15 +320,17 @@ class Downloader:
 # --------------------------------------------------------------------------
 # Copy to the scratch drive
 # --------------------------------------------------------------------------
-def copy_file(src, dst, cache=None, on_bytes=None, replace=False):
+def copy_file(src, dst, cache=None, on_bytes=None, replace=False, on_stage=None):
     """Copy via a part file, read the copy back and compare; one retry."""
     on_bytes = on_bytes or (lambda n: None)
+    on_stage = on_stage or no_stage
     if os.path.exists(dst) and not replace:
         raise Conflict("a different file with this name is already there")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     part, before = dst + PART, _stamp(src)
     for attempt in (1, 2):
         sent = 0
+        on_stage("copying")
         with open(src, "rb") as fin, open(part, "wb") as fout:
             while block := fin.read(BLOCK):
                 fout.write(block)
@@ -334,7 +341,7 @@ def copy_file(src, dst, cache=None, on_bytes=None, replace=False):
         if _stamp(src) != before:
             os.remove(part)
             raise FileChanged("the file changed during the copy")
-        ok, why = same_content(src, part, cache)
+        ok, why = same_content(src, part, cache, on_stage=on_stage)
         if ok:
             shutil.copystat(src, part)
             os.replace(part, dst)

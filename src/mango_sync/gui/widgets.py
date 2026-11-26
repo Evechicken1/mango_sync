@@ -2,6 +2,7 @@
 
 import html
 import os
+import re
 
 from PySide6.QtCore import Qt, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPalette
@@ -547,6 +548,10 @@ class Progress(QWidget):
     def __init__(self):
         super().__init__()
         self.text, self.file = label("", "", False), label("", "small", False)
+        self.file.setTextFormat(Qt.RichText)
+        self.note = label("", "warn", False)
+        self.note.hide()
+        self._shown_name = ""
         self.busy = QProgressBar()          # moves until the first step starts
         self.busy.setTextVisible(False)
         self.busy.setFixedHeight(8)
@@ -558,7 +563,9 @@ class Progress(QWidget):
         v.addWidget(self.text)
         v.addWidget(self.busy)
         v.addLayout(self.box)
+        v.addSpacing(4)
         v.addWidget(self.file)
+        v.addWidget(self.note)
         self.steps, self.current, self.samples, self.running = [], None, [], False
         self.hide()
 
@@ -577,12 +584,15 @@ class Progress(QWidget):
         self.busy.show()
         self.file.setText("")
         self.file.show()
+        self.note.hide()
+        self._shown_name = ""
 
     def end(self, look, text):
         """Show the outcome. The steps of the run that just ended stay visible."""
         self.show()
         self.busy.hide()
         self.file.hide()
+        self.note.hide()
         set_look(self.text, look, text)
         self.text.show()
         if not self.running:
@@ -598,6 +608,7 @@ class Progress(QWidget):
         self.current = None
         self.busy.hide()
         self.file.setText("")
+        self.note.hide()
 
     def _start(self, text, i):
         self.busy.hide()
@@ -624,14 +635,47 @@ class Progress(QWidget):
         elif kind == "plan":
             self.samples = []
         elif kind == "note":
-            self.file.setText(e["text"])
+            self.note.setText(e["text"])
+            self.note.show()
         elif kind == "waiting":
             set_look(self.text, "warn", "Connection lost. Waiting for it to return "
                      f"(pausing after {duration(e['seconds_left'])})…")
             self.text.show()
             self.samples = []
-        elif kind == "progress" and e["total"] and self.current is not None:
-            self._progress(self.current, e, now)
+        elif kind == "progress" and self.current is not None:
+            if e["total"]:
+                self._progress(self.current, e, now)
+            self._file_line(e)
+
+    # files at least this large get their own numbers on the file line
+    BIG = 50 * 1024 * 1024
+
+    def _file_line(self, e):
+        """The exact file being worked on, what happens to it, and how far it is."""
+        name = e.get("name") or ""
+        if name != self._shown_name:
+            self._shown_name = name
+            self.note.hide()                # notes are about the previous file
+        if not name:
+            self.file.setText("")
+            return
+        base = re.split(r"[\\/]", name.rstrip("\\/"))[-1]
+        folder = name[:len(name.rstrip("\\/")) - len(base)].rstrip("\\/")
+        if len(folder) > 110:
+            folder = "…" + folder[-108:]
+        line = f"<b>{html.escape(base)}</b>"
+        if e.get("stage"):
+            line += f" &nbsp;·&nbsp; {html.escape(e['stage'])}"
+        done, total = e.get("file_done"), e.get("file_total")
+        if total and total >= self.BIG and done is not None:
+            done = max(0, min(done, total))
+            line += (f" &nbsp;·&nbsp; {human(done)} of {human(total)}"
+                     f" ({100 * done / total:.0f}%)")
+        elif total:
+            line += f" &nbsp;·&nbsp; {human(total)}"
+        if folder:
+            line += f"<br><span style='color:#8d9097'>{html.escape(folder)}</span>"
+        self.file.setText(line)
 
     def _progress(self, step, e, now):
         self.text.hide()                # a connection warning is over once data moves
@@ -651,5 +695,3 @@ class Progress(QWidget):
                 speed = (d1 - d0) / (t1 - t0)
                 info += f", {human(speed)}/s, about {duration((total - done) / speed)} left"
         step.set(step.state, info)
-        name = e.get("name") or ""
-        self.file.setText(name if len(name) < 110 else "…" + name[-108:])

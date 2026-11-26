@@ -25,6 +25,8 @@ from .verify import HashCache, Verifier, checksum_equal, hash_file, same_content
 
 JUNK = {".ds_store", "thumbs.db", "desktop.ini"}
 BUSY_SECONDS = 120       # changed more recently than this: may still be recording
+# stages in which the step's byte count is this file's progress ("" = not said yet)
+TRANSFER_STAGES = {"", "sending", "receiving", "copying"}
 
 
 def is_junk(name):
@@ -41,11 +43,13 @@ class Context:
         self.conn = Connection(patience, retry_wait, 30, opener, waiting)
         self.check_conn = Connection(patience, retry_wait, CHECKSUM_TIMEOUT, opener, waiting)
         self.cache = HashCache(os.path.join(config.state_dir(), "hash_cache.json"))
-        self.verifier = Verifier(self.check_conn, self.cache)
+        self.verifier = Verifier(self.check_conn, self.cache, self.stage)
         self.journal = Journal()
         self.totals = {}
         self._done = self._total = 0
         self._name, self._last = "", 0.0
+        self._fsize = self._fstart = None
+        self._stage, self._sdone, self._stotal = "", None, None
 
     def steps(self, *names):
         """Announce the steps of this run; then start each with step(i)."""
@@ -72,9 +76,22 @@ class Context:
         self._done, self._total = 0, total
         self.emit("plan", files=items, bytes=total)
 
-    def file(self, name):
-        self._name = name
+    def file(self, name, size=None):
+        """The file this step is busy with now (size in bytes, if known)."""
+        self._name, self._fsize, self._fstart = name, size, self._done
+        self._stage, self._sdone, self._stotal = "", None, None
         self._tick(True)
+
+    def stage(self, text, total=None):
+        """What is happening to the current file now, e.g. "sending". With a
+        total (bytes), returns a counter for this stage's own progress."""
+        self._stage, self._sdone, self._stotal = text, 0, total
+        self._tick(True)
+
+        def tick(n):
+            self._sdone += n
+            self._tick(False)
+        return tick
 
     def add(self, n):
         self._done += n
@@ -84,7 +101,14 @@ class Context:
         now = time.monotonic()
         if force or now - self._last > 0.2:
             self._last = now
-            self.emit("progress", done=max(0, self._done), total=self._total, name=self._name)
+            if self._stotal:            # a stage with its own count, e.g. reading it back
+                fdone, ftotal = self._sdone, self._stotal
+            elif self._fsize is not None and self._stage in TRANSFER_STAGES:
+                fdone, ftotal = self._done - self._fstart, self._fsize
+            else:                       # e.g. ManGO re-reading: no count, only the size
+                fdone, ftotal = None, self._fsize
+            self.emit("progress", done=max(0, self._done), total=self._total, name=self._name,
+                      stage=self._stage, file_done=fdone, file_total=ftotal)
 
     def finish(self, **extra):
         self._tick(True)
@@ -274,7 +298,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
     ctx.start(len(new), sum(lf.size for lf, _ in new))
     up, made = _uploader(ctx), set()
     for lf, remote in new:
-        ctx.file(lf.path)
+        ctx.file(lf.path, lf.size)
         before = ctx._done
         try:
             parent = remote.rsplit("/", 1)[0]
@@ -297,7 +321,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
     ctx.step(2)
     ctx.start(len(check), sum(lf.size for lf, *_ in check))
     for lf, remote, reps in check:
-        ctx.file(lf.path)
+        ctx.file(lf.path, lf.size)
         try:
             state, why = compare(lf, reps, False, ctx)
             if state == "check":
@@ -316,7 +340,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
 
 def _uploader(ctx):
     return Uploader(ctx.conn, ctx.verifier, ctx.journal, ctx.add,
-                    lambda text: ctx.emit("note", text=text))
+                    lambda text: ctx.emit("note", text=text), ctx.stage)
 
 
 def _replace(ctx, pairs):
@@ -325,7 +349,7 @@ def _replace(ctx, pairs):
     ctx.start(len(pairs), sum(os.path.getsize(p) for p, _ in pairs))
     up = _uploader(ctx)
     for local, remote in pairs:
-        ctx.file(local)
+        ctx.file(local, os.path.getsize(local))
         try:
             up.upload(local, remote, replace=True)
             ctx.result("replaced", local, remote=remote)
@@ -408,9 +432,9 @@ def download(ctx, sessions, types=None, target=None, preview=False, replace=None
     ctx.step(1)
     ctx.start(len(new), sum(i[2][0].size for i in new))
     down = Downloader(ctx.conn, ctx.verifier, ctx.journal, ctx.add,
-                      lambda text: ctx.emit("note", text=text))
+                      lambda text: ctx.emit("note", text=text), ctx.stage)
     for local, remote, reps in new:
-        ctx.file(remote)
+        ctx.file(remote, reps[0].size)
         before = ctx._done
         try:
             down.download(remote, local, replace=local in replace)
@@ -422,7 +446,7 @@ def download(ctx, sessions, types=None, target=None, preview=False, replace=None
     ctx.step(2)
     ctx.start(len(check), sum(i[2][0].size for i in check))
     for local, remote, reps in check:
-        ctx.file(local)
+        ctx.file(local, reps[0].size)
         try:
             ok, why = ctx.verifier.check(local, remote, fresh=False)
             if ok:
@@ -500,10 +524,11 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
     ctx.step(1)
     ctx.start(len(new), sum(lf.size for lf, _ in new))
     for lf, dst in new:
-        ctx.file(lf.path)
+        ctx.file(lf.path, lf.size)
         before = ctx._done
         try:
-            copy_file(lf.path, dst, ctx.cache, ctx.add, replace=dst in replace)
+            copy_file(lf.path, dst, ctx.cache, ctx.add, replace=dst in replace,
+                      on_stage=ctx.stage)
             ctx.result("copied", lf.path, remote=dst, size=lf.size)
         except FileChanged:
             ctx.result("busy", lf.path)
@@ -514,9 +539,10 @@ def scratch_copy(ctx, days, preview=False, replace=None, **_):
     ctx.step(2)
     ctx.start(len(check), sum(lf.size for lf, _ in check))
     for lf, dst in check:
-        ctx.file(lf.path)
+        ctx.file(lf.path, lf.size)
         try:
-            ok, why = same_content(lf.path, dst, ctx.cache, refresh=False)
+            ok, why = same_content(lf.path, dst, ctx.cache, refresh=False,
+                                    on_stage=ctx.stage)
             if ok:
                 ctx.result("identical", lf.path)
             else:
@@ -607,7 +633,7 @@ def cleanup_check(ctx, where, **_):
     for unit, files in hashing:
         unit["status"] = "safe"
         for lf, remote in files:
-            ctx.file(lf.path)
+            ctx.file(lf.path, lf.size)
             try:
                 ok, why = ctx.verifier.check(lf.path, remote, fresh=False)
             except Exception as exc:  # noqa: BLE001
@@ -695,6 +721,7 @@ def _delete_unit(ctx, path, coll, trash):
     for lf, remote in files:
         if lf.busy:
             raise RuntimeError(f"{lf.rel} changed in the last minutes")
+        ctx.file(lf.path, lf.size)
         ok, why = ctx.verifier.check(lf.path, remote, fresh=True)
         if not ok:
             raise RuntimeError(f"{lf.rel}: {why}")

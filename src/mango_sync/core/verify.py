@@ -10,6 +10,19 @@ import threading
 HASH_CHUNK = 8 * 1024 * 1024
 
 
+def no_stage(text, total=None):
+    """Default for on_stage callbacks: what happens to a file now; returns a byte counter."""
+    return lambda n: None
+
+
+def hash_with_stage(path, cache, on_stage, text="checking: reading it on this PC"):
+    """hash_file, telling on_stage when the file really has to be read (not cached)."""
+    st = os.stat(path)
+    if cache is not None and cache.get(path, st.st_size, st.st_mtime_ns):
+        return hash_file(path, cache)
+    return hash_file(path, cache, on_bytes=on_stage(text, st.st_size))
+
+
 class HashCache:
     """{path: size, mtime_ns, sha256, md5}: an unchanged file is hashed only once."""
 
@@ -91,8 +104,9 @@ def checksum_equal(server, rec):
 class Verifier:
     """conn must have a long timeout (connection.CHECKSUM_TIMEOUT)."""
 
-    def __init__(self, conn, cache=None):
+    def __init__(self, conn, cache=None, on_stage=None):
         self.conn, self.cache = conn, cache
+        self.on_stage = on_stage or no_stage
 
     def server_checksum(self, path, fresh):
         from irods import keywords as kw
@@ -111,10 +125,12 @@ class Verifier:
             return False, "the copy on ManGO is incomplete"
         if any(r.size != size for r in good):
             return False, f"size differs (here {size}, ManGO {good[0].size})"
-        rec = hash_file(local, self.cache, on_bytes=on_bytes)
+        rec = (hash_file(local, self.cache, on_bytes=on_bytes) if on_bytes
+               else hash_with_stage(local, self.cache, self.on_stage))
         registered = [r.checksum for r in good if r.checksum]
         if not fresh and registered and all(checksum_equal(c, rec) for c in registered):
             return True, "identical"
+        self.on_stage("checking: ManGO re-reads its copy")
         eq = checksum_equal(self.server_checksum(remote, fresh or bool(registered)), rec)
         if eq is None:
             return False, "ManGO gave no readable checksum"
@@ -129,14 +145,21 @@ class Verifier:
         return True, "identical"
 
 
-def same_content(a, b, cache=None, refresh=True):
+def same_content(a, b, cache=None, refresh=True, on_stage=None):
     """(ok, reason) for two local or network-drive files. refresh=True re-reads b
     (always after writing it); False may use a cached hash of an unchanged b."""
+    on_stage = on_stage or no_stage
     if not os.path.exists(b):
         return False, "not there yet"
     if os.path.getsize(a) != os.path.getsize(b):
         return False, "size differs"
-    hb = hash_file(b, refresh=True) if refresh else hash_file(b, cache)
-    if hash_file(a, cache)["sha256"] == hb["sha256"]:
+    if refresh:
+        hb = hash_file(b, refresh=True,
+                       on_bytes=on_stage("checking: reading the copy back",
+                                         os.path.getsize(b)))
+    else:
+        hb = hash_with_stage(b, cache, on_stage, "checking: reading the copy")
+    if hash_with_stage(a, cache, on_stage, "checking: reading the original")["sha256"] \
+            == hb["sha256"]:
         return True, "identical"
     return False, "content differs"
