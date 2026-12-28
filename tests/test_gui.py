@@ -153,3 +153,38 @@ def test_deleting_names_the_sessions(app, monkeypatch):
     page.bar.tick(True)
     page._delete()
     assert "TDMS/261227_KK193" in asked[0] and "KK191" not in asked[0]
+
+
+def test_update_button_follows_the_update(app, monkeypatch):
+    from mango_sync.core.config import Settings
+    from mango_sync.gui import app as A
+    started, asked = [], []
+
+    class FakeJob(widgets.Job):
+        def start(self):
+            started.append(self)
+    monkeypatch.setattr(A, "Job", FakeJob)
+    monkeypatch.setattr(A.QMessageBox, "question", lambda *a: asked.append(a[2]))
+    w = A.MainWindow(Settings())
+    w.check_update()
+    started[0].event.emit({"type": "update", "available": True})
+    started[0].finished.emit(0)
+    assert w.update_btn.text() == "Update available" and w.update_btn.objectName() == "primary"
+    w.queue.current = object()
+    w.update_app()
+    assert len(started) == 1 and "transfer" in w.update_text.text()
+    w.queue.current = None
+    w.update_app()
+    assert started[1].kind == "update_install" and not w.update_btn.isEnabled()
+    started[1].failure = {"reason": "GitHub cannot be reached"}
+    started[1].finished.emit(1)
+    assert "cannot be reached" in w.update_text.text() and w.update_btn.isEnabled()
+    w.update_app()
+    started[2].event.emit({"type": "update", "installed": True})
+    started[2].finished.emit(0)
+    app.processEvents()
+    assert asked and w.update_btn.text() == "Restart ManGO Sync"
+    ran = []
+    monkeypatch.setattr(A.QProcess, "startDetached", lambda *a: ran.append(a) or True)
+    w.update_app()
+    assert ran[0][1] == ["-m", "mango_sync"] and len(started) == 3

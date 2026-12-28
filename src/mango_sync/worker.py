@@ -127,7 +127,7 @@ def main():
     logging.getLogger("irods").setLevel(logging.CRITICAL)
     sys.unraisablehook = lambda *_: None    # the client complains about dead handles
     job = json.loads(sys.stdin.readline())
-    if job["kind"] in jobs.BIG_JOBS:
+    if job["kind"] in jobs.EXCLUSIVE:
         try:
             with Lock():
                 code = run(job, out)

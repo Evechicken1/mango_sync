@@ -626,7 +626,7 @@ class SettingsPage(Page):
         self.v.addSpacing(14)
         self.v.addWidget(label(f"ManGO Sync {__version__}", "hint"))
         self.update_note = label("", "small")
-        self.update_btn = button("Update", win.update_app)
+        self.update_btn = button("Update ManGO Sync", win.update_app)
         self.v.addLayout(row(self.update_btn, button("Open the log folder", self._logs),
                              stretch=True))
         self.v.addWidget(self.update_note)

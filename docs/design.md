@@ -54,6 +54,13 @@ The GUI starts `python -m mango_sync.worker` with a job as JSON on stdin and rea
 one JSON event per line. Stop = end that process; the journal on disk lets the next
 run continue. Only one job runs at a time per Windows user.
 
+## Updating
+
+`core/update.py`: a git clone does `git pull --ff-only`; an unpacked ZIP downloads the ZIP of
+the newest commit, checks it completely, then replaces the files, and puts the old ones back
+if that fails. `_commit.txt` says which commit a ZIP is: GitHub fills it in (`export-subst`),
+later the updater does. Everything pushed to `main` therefore reaches the lab: test first.
+
 ## Files
 
 | What | Where |

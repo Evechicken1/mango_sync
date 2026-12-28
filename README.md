@@ -7,7 +7,7 @@ Move lab data between your PC, ManGO and the scratch drive, without a terminal.
 ## Install
 
 1. Get the code: open **Code > Download ZIP** on this page and unpack it, or
-   `git clone` it (needed for the Update button).
+   `git clone` it. Both can be updated from the app.
 2. Double-click **Install.bat**. It offers to install Python if the PC has none.
 3. The setup opens. Next time, use the **ManGO Sync** shortcut on your desktop.
 
@@ -78,6 +78,11 @@ only come from ManGO.
   as *Skipped*. Clean up leaves them on disk.
 
 Checking makes ManGO read every uploaded file back, so a large upload takes somewhat longer.
+
+## Update
+
+Press **Update ManGO Sync** at the bottom left; it reads **Update available** when there is a
+new version. Your settings and login stay. Wait until no transfer is running.
 
 ## If something goes wrong
 

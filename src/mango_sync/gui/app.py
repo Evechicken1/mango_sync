@@ -1,6 +1,5 @@
 """Main window."""
 
-import os
 import sys
 
 from PySide6.QtCore import QProcess, QTimer, QUrl
@@ -15,17 +14,11 @@ from ..core import config
 from .pages import (
     CleanupPage, DownloadPage, HistoryPage, ScratchPage, SettingsPage, UploadPage,
 )
-from .runner import Job, PortCheck, Queue, python_exe
+from .runner import Job, PortCheck, Queue
 from .widgets import ACCESS_URL, LoginPanel, button, label, light_look, set_look
 from .wizard import SetupWizard
 
 PAGE_OF = {"upload": 0, "download": 1, "scratch_copy": 2}
-
-
-def repo_dir():
-    """The folder Install.bat was run in, when the app runs from a git clone."""
-    d = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-    return d if os.path.isdir(os.path.join(d, ".git")) else None
 
 
 class MainWindow(QMainWindow):
@@ -60,6 +53,15 @@ class MainWindow(QMainWindow):
         for w in (self.running, self.net, self.access_btn, self.login, self.login_btn):
             w.setContentsMargins(16, 0, 8, 0)
             sv.addWidget(w)
+        self.update_job, self.update_ready, self.updated = None, False, False
+        self.update_btn = button("Update ManGO Sync", self.update_app)
+        self.update_text = label("", "small")
+        self.update_text.hide()
+        uv = QVBoxLayout()
+        uv.setContentsMargins(16, 10, 16, 0)
+        uv.addWidget(self.update_btn)
+        uv.addWidget(self.update_text)
+        sv.addLayout(uv)
 
         self.resume_bar = QFrame()
         self.resume_bar.setObjectName("card")
@@ -97,6 +99,10 @@ class MainWindow(QMainWindow):
     def begin_checks(self):
         self.timer.start(60_000)
         self.check_network()
+        self.update_timer = QTimer(self)
+        self.update_timer.timeout.connect(self.check_update)
+        self.update_timer.start(6 * 3600 * 1000)
+        self.check_update()
 
     # --- navigation -------------------------------------------------------
     def _go(self, i):
@@ -213,52 +219,90 @@ class MainWindow(QMainWindow):
             self.queue.waiting.clear()
             self.queue.current.stop()
             self.queue.current.process.waitForFinished(3000)
+        if self.update_job is not None:
+            if self.update_job.kind == "update_install":
+                self._update_note("warn", "Wait until the update is finished.")
+                e.ignore()
+                return
+            self.update_job.stop()
+            self.update_job.process.waitForFinished(3000)
         if self.login_job is not None:
             self.login_job.stop()
             self.login_job.process.waitForFinished(3000)
         e.accept()
 
     # --- update -------------------------------------------------------------
+    def check_update(self):
+        """In the background: is there a newer version? A failure is not worth a message."""
+        if self.update_job is None and not self.updated:
+            self._update_job("update_check", lambda job: None)
+
     def update_app(self):
-        page = self.pages[5]
-        root = repo_dir()
+        if self.updated:
+            self._restart()
+        elif self.queue.current:
+            self._update_note("warn", "Wait until the transfer is finished.")
+        elif self.update_job is None or self.update_job.kind == "update_check":
+            if self.update_job is not None:
+                self.update_job.stop()
+                self.update_job = None
+            self._update_note("hint", "Updating…")
+            self._update_job("update_install",
+                             lambda job: self._update_note("bad", job.failure["reason"]
+                                                           if job.failure else
+                                                           "The update stopped. Try again."))
+
+    def _update_job(self, kind, failed):
+        job = self.update_job = Job(kind, {}, self.settings, self)
+        self._update_buttons()
+
+        def finished(code):
+            if self.update_job is not job:
+                return              # replaced by a newer one
+            self.update_job = None
+            if code:
+                failed(job)
+            self._update_buttons()
+        job.event.connect(lambda e: self._update_event(e) if e["type"] == "update" else None)
+        job.finished.connect(finished)
+        job.start()
+
+    def _update_event(self, e):
+        if "available" in e:
+            self.update_ready = e["available"]
+        elif e["installed"]:
+            self.updated, self.update_ready = True, False
+            self._update_note("ok", "Updated. Restart to use the new version.")
+            # after this event is handled, so the question does not hold it up
+            QTimer.singleShot(0, self._offer_restart)
+        else:
+            self.update_ready = False
+            self._update_note("ok", "Already the newest version.")
+
+    def _update_note(self, look, text):
+        for w in (self.update_text, self.pages[5].update_note):
+            set_look(w, look, text)
+        self.update_text.setVisible(bool(text))
+
+    def _update_buttons(self):
+        busy = self.update_job is not None and self.update_job.kind == "update_install"
+        text = ("Restart ManGO Sync" if self.updated else
+                "Update available" if self.update_ready else "Update ManGO Sync")
+        for b in (self.update_btn, self.pages[5].update_btn):
+            b.setEnabled(not busy)
+            b.setText(text)
+        set_look(self.update_btn, "primary" if self.updated or self.update_ready else "")
+
+    def _offer_restart(self):
+        if QMessageBox.question(self, "ManGO Sync", "ManGO Sync was updated. Restart it now?"
+                                ) == QMessageBox.Yes:
+            self._restart()
+
+    def _restart(self):
         if self.queue.current:
-            set_look(page.update_note, "warn", "Wait until the transfer is finished.")
-            return
-        if root is None:
-            set_look(page.update_note, "warn", "This copy was not installed with git. "
-                     "Download the new version from GitHub and run Install.bat again.")
-            return
-        page.update_btn.setEnabled(False)
-        steps = [("git", ["pull", "--ff-only"]),
-                 (python_exe(), ["-m", "pip", "install", "-q", "-e", "."])]
-        output = []
-
-        def run_next():
-            if not steps:
-                page.update_btn.setEnabled(True)
-                fresh = any("Already up to date" in o for o in output)
-                set_look(page.update_note, "ok", "Already the newest version." if fresh else
-                         "Updated. Close and start ManGO Sync again.")
-                return
-            program, args = steps.pop(0)
-            set_look(page.update_note, "hint", "Updating…")
-            p = QProcess(self)
-            p.setWorkingDirectory(root)
-            p.setProcessChannelMode(QProcess.MergedChannels)
-
-            def fail(text):
-                page.update_btn.setEnabled(True)
-                set_look(page.update_note, "bad", f"The update failed: {text[-400:]}")
-
-            def finished(code, _status):
-                output.append(bytes(p.readAll()).decode("utf-8", "replace").strip())
-                run_next() if code == 0 else fail(output[-1])
-            p.finished.connect(finished)
-            p.errorOccurred.connect(lambda err: fail("git is not installed on this PC.")
-                                    if err == QProcess.FailedToStart else None)
-            p.start(program, args)
-        run_next()
+            self._update_note("warn", "Wait until the transfer is finished.")
+        elif QProcess.startDetached(sys.executable, ["-m", "mango_sync"]):
+            self.close()
 
 
 def main():

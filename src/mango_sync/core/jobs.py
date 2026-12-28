@@ -15,7 +15,7 @@ import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from . import config
+from . import config, update
 from .connection import (
     CHECKSUM_TIMEOUT, Connection, LoginRequired, OutageTooLong, is_auth_error,
 )
@@ -1022,10 +1022,22 @@ def login(ctx, **_):
     ctx.finish()
 
 
+def update_check(ctx, **_):
+    ctx.emit("update", available=update.available())
+    ctx.finish()
+
+
+def update_install(ctx, **_):
+    ctx.emit("update", installed=update.install())
+    ctx.finish()
+
+
 JOBS = {"upload": upload, "download": download, "scratch_copy": scratch_copy,
         "cleanup_check": cleanup_check, "cleanup_delete": cleanup_delete,
         "list_sessions": list_sessions, "check_login": check_login, "ls": ls,
-        "login": login}
+        "login": login, "update_check": update_check, "update_install": update_install}
 # these transfer or delete: one at a time, kept in the history
 BIG_JOBS = {"upload", "download", "scratch_copy", "cleanup_check", "cleanup_delete"}
+# never two of these at once, also not from another window or a scheduled task
+EXCLUSIVE = BIG_JOBS | {"update_install"}
 RESUMABLE = {"upload", "download", "scratch_copy"}

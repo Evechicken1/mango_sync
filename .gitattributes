@@ -1,3 +1,4 @@
 * text=auto
 *.bat text eol=crlf
 *.png binary
+src/mango_sync/_commit.txt export-subst
