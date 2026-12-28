@@ -339,28 +339,45 @@ def upload_places(settings, source="local"):
     return [(f.local, f.collection) for f in settings.folders]
 
 
-def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
+def upload(ctx, folders=None, preview=False, replace=None, source="local", remove=None,
+           confirm="", **_):
     """folders: paths on disk to include (None = all of `source`). source: "local"
     or "scratch" (see upload_places). replace: [[local, remote]] that a person
-    approved; then only those are uploaded."""
+    approved; then only those are uploaded. remove: [[remote, other copy or ""]] that
+    a person approved: those are deleted from ManGO, and then only their session folders
+    are compared and uploaded again. confirm: "DELETE" if any of them has no other copy."""
     if replace:
         return _replace(ctx, replace)
-    places = upload_places(ctx.settings, source)
+    every = places = upload_places(ctx.settings, source)
+    sessions = None         # {folder on disk: {session folders}}; None = all
+    if remove:
+        if any(not also for _, also in remove) and confirm != "DELETE":
+            raise PermissionError("permanent deletion was not confirmed")
+        preview, sessions = False, _sessions_of(places, [remote for remote, _ in remove])
+        folders = list(sessions)
     if folders is not None:
         wanted = {os.path.normcase(os.path.abspath(p)) for p in folders}
         places = [(l, c) for l, c in places if os.path.normcase(os.path.abspath(l)) in wanted]
-    if preview:
-        ctx.steps("Comparing with ManGO")
-    else:
-        ctx.steps("Comparing with ManGO", "Uploading",
-                  "Checking files that were already on ManGO")
-    ctx.step(0)
+    steps = ["Comparing with ManGO"]
+    if not preview:
+        steps += ["Uploading", "Checking files that were already on ManGO"]
+    if remove:
+        steps.insert(0, "Removing the files you chose from ManGO")
+    ctx.steps(*steps)
+    first = len(steps) - (1 if preview else 3)      # the step that compares
+    if remove:
+        ctx.step(0)
+        _remove_extras(ctx, every, remove)
+    ctx.step(first)
     skipped = []            # .phy folders (list.append is safe from the listing threads)
     tops = {local: walk_top(local, skipped) for local, _ in places if os.path.isdir(local)}
+    if sessions is not None:
+        tops = {local: ([], [e for e in subs if e.name.casefold() in sessions[local]])
+                for local, (_, subs) in tops.items()}
     # units: per folder one question to ManGO, its loose files, and each subfolder
     listing = Listing(ctx, sum(2 + len(subs) for _, subs in tops.values())
                       + len(places) - len(tops))
-    new, check = [], []
+    new, check, extras = [], [], []
     for local, collection in places:
         if local not in tops:
             ctx.result("error", local, reason="folder not found")
@@ -377,7 +394,10 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
                 if error:
                     raise error     # an unreadable folder must not look like an empty one
                 yield sub.path, files
+        here = {}           # session folder -> its files, as names on ManGO
         for path, files in pieces():
+            if path != local and files:
+                here[os.path.basename(path).casefold()] = {lf.rel.casefold() for lf in files}
             for lf in files:
                 remote, reps = f"{collection}/{lf.rel}", index.get(lf.rel, [])
                 if lf.busy:
@@ -387,8 +407,13 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
                 else:
                     check.append((lf, remote, reps))
             listing.tick(path, len(files))
+        extras += find_extras(every, collection, index, here)
     for path in sorted(skipped):
         ctx.result("skipped", path, reason="phy cache, not uploaded")
+    for remote, reps, also in extras:
+        ctx.result("extra", remote, also=also, source=source, size=reps[0].size,
+                   date=_server_when(reps), reason=f"only on ManGO; same content as {also}"
+                   if also else "only on ManGO; no other copy found there")
 
     if preview:
         for lf, remote in new:
@@ -401,7 +426,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
                 ctx.result("present", lf.path)
         return ctx.finish(bytes=sum(lf.size for lf, _ in new), preview=True)
 
-    ctx.step(1)
+    ctx.step(first + 1)
     ctx.start(len(new), sum(lf.size for lf, _ in new))
     up, made = _uploader(ctx), set()
     for lf, remote in new:
@@ -425,7 +450,7 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
             _error(ctx, lf.path, exc)
         ctx.add(before + lf.size - ctx._done)
 
-    ctx.step(2)
+    ctx.step(first + 2)
     ctx.start(len(check), sum(lf.size for lf, *_ in check))
     for lf, remote, reps in check:
         ctx.file(lf.path, lf.size)
@@ -443,6 +468,104 @@ def upload(ctx, folders=None, preview=False, replace=None, source="local", **_):
             _error(ctx, lf.path, exc)
         ctx.add(lf.size)
     ctx.finish()
+
+
+def _on_disk(places, remote):
+    """Where `remote` would be on disk, for each upload folder that covers it."""
+    out = []
+    for local, coll in places:
+        prefix = coll.rstrip("/") + "/"
+        if remote.startswith(prefix) and _safe(remote[len(prefix):]):
+            out.append((local, os.path.join(local, *remote[len(prefix):].split("/"))))
+    return out
+
+
+def find_extras(places, collection, index, here):
+    """[(server path, replicas, other copy)] of files on ManGO that are not on disk,
+    inside session folders that are. here: {session folder: {its files}}, casefolded.
+
+    A session folder that is not on disk, or is empty there, says nothing (Clean up
+    empties them), so its files are never listed. other copy: a file elsewhere in the
+    collection with the same registered checksum that is not itself an extra, or ""."""
+    found = []
+    for rel, reps in sorted(index.items()):
+        parts = rel.split("/")
+        files = here.get(parts[0].casefold()) if len(parts) > 1 else None
+        if files is None or rel.casefold() in files:
+            continue
+        if is_junk(parts[-1]) or any(is_skipped_dir(p) for p in parts[:-1]):
+            continue            # never uploaded, so never missing here either
+        remote = f"{collection}/{rel}"
+        disk = _on_disk(places, remote)
+        if disk and not any(os.path.exists(p) for _, p in disk):
+            found.append((rel, remote, reps))
+    if not found:
+        return []
+    extra, copies = {rel for rel, *_ in found}, {}
+    for rel, reps in sorted(index.items()):
+        if rel not in extra:
+            for r in reps:
+                if r.good and r.checksum and r.size:
+                    copies.setdefault((r.size, r.checksum), f"{collection}/{rel}")
+    return [(remote, reps, next((copies[r.size, r.checksum] for r in reps
+                                 if (r.size, r.checksum) in copies), ""))
+            for _, remote, reps in found]
+
+
+def _sessions_of(places, remotes):
+    """{folder on disk: {session folder, casefolded}} that the server paths belong to."""
+    out = {}
+    for remote in remotes:
+        for local, path in _on_disk(places, remote):
+            name = os.path.relpath(path, local).split(os.sep)[0]
+            out.setdefault(local, set()).add(name.casefold())
+    return out
+
+
+def _remove_extras(ctx, places, items):
+    """Delete files that a person chose from the "extra" results from ManGO, for good.
+    Everything the person was told is checked again first."""
+    chosen = {remote for remote, _ in items}
+    for i, (remote, also) in enumerate(items):
+        ctx.count(i, len(items), remote, unit="files", stage="checking once more")
+        try:
+            why = _keep_extra(ctx, places, remote, also, chosen)
+            if why:
+                ctx.result("kept", remote, reason=why)
+                continue
+            if ctx.conn.stat(remote) is not None:       # None: an earlier try got through
+                ctx.conn.run(lambda s: _unlink(s, remote))
+            ctx.result("removed", remote)
+        except Exception as exc:  # noqa: BLE001
+            _error(ctx, remote, exc)
+    ctx.count(len(items), len(items), unit="files")
+
+
+def _keep_extra(ctx, places, remote, also, chosen):
+    """Why `remote` must stay on ManGO after all, or ""."""
+    disk = _on_disk(places, remote)
+    if not disk:
+        return "not inside an upload folder"
+    if any(os.path.exists(p) for _, p in disk):
+        return "this file is on disk here now"
+    if not any(os.path.isdir(os.path.join(local, os.path.relpath(p, local).split(os.sep)[0]))
+               for local, p in disk):
+        return "its session folder is not on disk here any more"
+    if also and ctx.conn.stat(remote) is not None:
+        if also in chosen or ctx.conn.stat(also) is None:
+            return "the other copy on ManGO is gone"
+        if (ctx.verifier.server_checksum(also, fresh=True)
+                != ctx.verifier.server_checksum(remote, fresh=False)):
+            return "the other copy on ManGO is not identical"
+    return ""
+
+
+def _unlink(session, remote):
+    from irods.exception import DataObjectDoesNotExist
+    try:
+        session.data_objects.unlink(remote, force=True)         # not to the trash
+    except DataObjectDoesNotExist:
+        pass            # an earlier try got through before the line dropped
 
 
 def _uploader(ctx):

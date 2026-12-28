@@ -70,3 +70,39 @@ def test_titles():
     assert job_title("upload", {"replace": [[1, 2]]}) == "Replacing 1 file on ManGO"
     assert "nothing is deleted" in job_title("cleanup_check", {"where": "scratch"})
     assert job_title("cleanup_delete", {"paths": ["a", "b"]}) == "Deleting 2 sessions"
+    assert job_title("upload", {"remove": [["a", ""]]}) == (
+        "Removing 1 file from ManGO, then uploading again")
+
+
+def test_extra_files_are_asked_about(app, monkeypatch):
+    r, sent, asked = widgets.Results(), [], []
+    r.remove.connect(sent.append)
+    assert r.extras.isHidden() and r.remove_btn.isHidden()
+    base = {"type": "result", "status": "extra", "size": 5, "date": "2026-12-27 19:04",
+            "source": "local"}
+    r.add(dict(base, path="/z/TDMS/X2/a.bin", also="/z/TDMS/X1/a.bin"))
+    r.add(dict(base, path="/z/TDMS/X2/b.bin", also=""))
+    assert not r.extras.isHidden() and "2 files are" in r.extra_text.text()
+    answer, typed = [widgets.QMessageBox.No], ["no"]
+    monkeypatch.setattr(widgets.QInputDialog, "getText",
+                        lambda *a: asked.append(a[2]) or (typed[0], True))
+    monkeypatch.setattr(widgets.QMessageBox, "question",
+                        lambda *a: asked.append(a[2]) or answer[0])
+    r._remove()
+    assert asked == [] and sent == []            # nothing is ticked beforehand
+    r._tick_copies()
+    r._remove()
+    assert len(asked) == 1 and "WARNING" not in asked[0] and sent == []
+    assert "X2/a.bin" in asked[0] and "for good" in asked[0]
+    answer[0] = widgets.QMessageBox.Yes
+    r._remove()
+    assert len(sent.pop()) == 1
+    r.extras.item(1, 0).setCheckState(widgets.Qt.Checked)
+    r._remove()
+    assert "WARNING" in asked[-1] and sent == []     # the only copy: DELETE must be typed
+    typed[0] = "DELETE"
+    r._remove()
+    assert [[e["path"], e["also"]] for e in sent[0]] == [
+        ["/z/TDMS/X2/a.bin", "/z/TDMS/X1/a.bin"], ["/z/TDMS/X2/b.bin", ""]]
+    r.clear()
+    assert r.extras.isHidden()

@@ -26,6 +26,9 @@ def job_title(kind, params):
     p = params or {}
     n = len(p.get("replace") or [])
     if kind == "upload":
+        if p.get("remove"):
+            return (f"Removing {plural(len(p['remove']), 'file', 'files')} from ManGO, then "
+                    "uploading again")
         if n:
             return f"Replacing {plural(n, 'file', 'files')} on ManGO"
         src = "the scratch drive" if p.get("source") == "scratch" else "this PC"
@@ -89,6 +92,7 @@ class JobPage(Page):
         self.v.addWidget(self.progress)
         self.results = Results(self.there)
         self.results.replace.connect(self.replace)
+        self.results.remove.connect(self.remove)
         self.v.addWidget(self.results, 1)
         self.buttons()
 
@@ -122,6 +126,7 @@ class JobPage(Page):
         self.start_btn.setEnabled(not busy)
         self.stop_btn.setEnabled(busy)
         self.results.replace_btn.setEnabled(not busy)
+        self.results.remove_btn.setEnabled(not busy)
 
     def stop(self):
         if self.job in self.win.queue.waiting:
@@ -147,14 +152,27 @@ class JobPage(Page):
             n = t.get("new", 0)
             text = (f"{plural(n, 'file', 'files')} to transfer, "
                     f"{human(e.get('bytes', 0))}." if n else "Nothing new to transfer.")
-            self.progress.end("ok", "Preview: " + text + " Nothing was changed.")
+            if t.get("extra"):
+                text += (f" {plural(t['extra'], 'file is', 'files are')} only on ManGO; "
+                         "see below.")
+            self.progress.end("warn" if t.get("extra") else "ok",
+                              "Preview: " + text + " Nothing was changed.")
         elif t.get("error"):
             self.progress.end("bad", f"Finished, but {plural(t['error'], 'file', 'files')} "
                               "failed. Start again to retry only those.")
-        elif t.get("conflict"):
+        elif t.get("removed") or t.get("kept"):
+            kept, ask = t.get("kept", 0), t.get("conflict", 0) + t.get("extra", 0)
+            text = (f"Finished and checked. {plural(t.get('removed', 0), 'file', 'files')} "
+                    f"removed from ManGO, {t.get('uploaded', 0)} uploaded.")
+            if kept:
+                text += f" {plural(kept, 'file was', 'files were')} kept; see why below."
+            if ask:
+                text += f" {plural(ask, 'file needs', 'files need')} your decision below."
+            self.progress.end("warn" if kept or ask else "ok", text)
+        elif t.get("conflict") or t.get("extra"):
+            n = t.get("conflict", 0) + t.get("extra", 0)
             self.progress.end("warn", "Finished and checked. "
-                              f"{plural(t['conflict'], 'file needs', 'files need')} your "
-                              "decision below.")
+                              f"{plural(n, 'file needs', 'files need')} your decision below.")
         else:
             self.progress.end("ok", "Finished. Every transferred file was checked.")
 
@@ -173,6 +191,9 @@ class JobPage(Page):
         self.win.update_unfinished()
 
     def replace(self, chosen):
+        pass
+
+    def remove(self, chosen):
         pass
 
 
@@ -235,6 +256,11 @@ class UploadPage(JobPage):
 
     def replace(self, chosen):
         self.launch("upload", {"replace": [[c["path"], c["remote"]] for c in chosen]})
+
+    def remove(self, chosen):
+        # the window had DELETE typed if any of these has no other copy
+        self.launch("upload", {"remove": [[c["path"], c["also"]] for c in chosen],
+                               "source": chosen[0]["source"], "confirm": "DELETE"})
 
 
 class DownloadPage(JobPage):

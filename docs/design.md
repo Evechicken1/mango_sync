@@ -21,7 +21,14 @@ share only settings, the ManGO login and the local hash cache.
 5. **Files changed in the last 2 minutes are left alone:** they may still be
    recording.
 
-6. **`.phy` folders are never transferred** (`jobs.SKIP_DIRS`): phy's cache, rebuilt
+6. **Nothing is removed from ManGO without a person choosing it.** Upload lists files that
+   are on ManGO but not on disk (*extra*), only inside session folders that exist on disk
+   with files in them: a session that Clean up removed says nothing about ManGO. Approved
+   ones are deleted for good (no trash), and then only their session folders are compared
+   and uploaded again. Just before deleting, the file must still be absent on disk, and if
+   another copy was shown, ManGO re-reads that copy and it must be identical. A file
+   without another copy requires typing DELETE.
+7. **`.phy` folders are never transferred** (`jobs.SKIP_DIRS`): phy's cache, rebuilt
    by phy, often thousands of tiny files per session. Upload reports each one as
    *skipped*; Clean up judges a session without it and leaves it on disk.
 

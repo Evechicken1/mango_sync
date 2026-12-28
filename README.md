@@ -56,6 +56,12 @@ only come from ManGO.
 
 - **Nothing on ManGO is replaced unless you tick it.** A file that differs is listed with
   both sizes and dates. If you do replace it, the old copy goes to the ManGO trash.
+- **Files that do not belong are pointed out.** If a session folder on ManGO has files that
+  the same folder on this PC does not have (for example, another animal's files that were
+  first saved in the wrong folder), Upload and Preview list them and ask what to do. It shows
+  whether ManGO has the same file elsewhere. Nothing is removed unless you tick it and
+  confirm. The ticked files are then deleted from ManGO for good, and the session folder is
+  compared and uploaded again. A file with no other copy asks you to type DELETE. Sessions that are no longer on this PC are not judged.
 - **A half-uploaded file never has the real name.** It is called `….mango-part` until ManGO
   has re-read it and the checksum matches.
 - **Connection lost?** The app waits (30 minutes; see Settings) and continues within the

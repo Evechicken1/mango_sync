@@ -427,3 +427,94 @@ def test_phy_cache_folders_are_skipped_and_reported(env, old_file, tmp_path):
     env("cleanup_delete", where="local", paths=[str(tmp_path / "TDMS/261101_X")])
     assert not (tmp_path / "TDMS/261101_X/imec0_ks4/spike_times.npy").exists()
     assert (tmp_path / "TDMS/261101_X/imec0_ks4/.phy/spikes_per_cluster.pkl").exists()
+
+
+def _mixed_up(env, old_file):
+    """X2's folder first held X1's files; the PC was corrected, ManGO was not."""
+    old_file("TDMS/261101_X1/x1.bin", b"one")
+    old_file("TDMS/261101_X2/x2.bin", b"two")
+    for rel, d in (("261101_X1/x1.bin", b"one"), ("261101_X2/x1.bin", b"one"),
+                   ("261101_X2/x2.bin", b"two"), ("261101_X2/lost.bin", b"only")):
+        env.mango.objects[f"{C}/{rel}"] = Obj(d)
+        env.mango.chksum(f"{C}/{rel}")
+
+
+def extras(env):
+    return {e["path"][len(C) + 1:]: e["also"][len(C) + 1:] for e in env.events
+            if e["type"] == "result" and e["status"] == "extra"}
+
+
+def test_extra_files_on_mango_are_reported_and_never_removed_unasked(env, old_file):
+    _mixed_up(env, old_file)
+    before = set(env.mango.objects)
+    want = {"261101_X2/x1.bin": "261101_X1/x1.bin", "261101_X2/lost.bin": ""}
+    for preview in (True, False):
+        env("upload", preview=preview)
+        assert extras(env) == want
+    assert set(env.mango.objects) == before and env.mango.trash == {}
+
+
+def test_what_is_not_an_extra(env, old_file, tmp_path):
+    old_file("TDMS/261101_X/A.bin", b"a")
+    (tmp_path / "TDMS/261102_X").mkdir()                    # emptied by hand
+    old_file("TDMS/261103_X/.phy/c.pkl", b"c")              # Clean up left only the cache
+    for rel in ("261101_X/a.bin", "261101_X/Thumbs.db", "261101_X/k/.phy/c.pkl",
+                "261102_X/1.bin", "261103_X/1.bin", "261104_X/1.bin", "loose.bin"):
+        env.mango.objects[f"{C}/{rel}"] = Obj(b"a")
+    env("upload", preview=True)
+    assert extras(env) == {}
+
+
+def test_two_extras_are_not_each_others_copy(env, old_file):
+    old_file("TDMS/261101_X/a.bin", b"a")
+    for n in ("p", "q"):
+        env.mango.objects[f"{C}/261101_X/{n}.bin"] = Obj(b"same")
+        env.mango.chksum(f"{C}/261101_X/{n}.bin")
+    env("upload", preview=True)
+    assert extras(env) == {"261101_X/p.bin": "", "261101_X/q.bin": ""}
+
+
+def test_removing_chosen_extras_then_uploads_that_session_again(env, old_file):
+    _mixed_up(env, old_file)
+    old_file("TDMS/261101_X2/missing.bin", b"new")
+    old_file("TDMS/261105_Y/other.bin", b"not asked for")
+    wrong, lost = f"{C}/261101_X2/x1.bin", f"{C}/261101_X2/lost.bin"
+    both = [[wrong, f"{C}/261101_X1/x1.bin"], [lost, ""]]
+    with pytest.raises(PermissionError):
+        env("upload", remove=both)              # lost.bin has no other copy
+    assert wrong in env.mango.objects and lost in env.mango.objects
+    res = env("upload", remove=both, confirm="DELETE")
+    assert st(res) == {"x1.bin": "removed", "lost.bin": "removed", "x2.bin": "identical",
+                       "missing.bin": "uploaded"}
+    assert env.mango.trash == {}
+    assert sorted(env.mango.objects) == [f"{C}/261101_X1/x1.bin", f"{C}/261101_X2/missing.bin",
+                                         f"{C}/261101_X2/x2.bin"]
+    names = next(e["names"] for e in env.events if e["type"] == "steps")
+    assert [(e["step"], e["text"]) for e in env.events if e["type"] == "phase"] == list(
+        enumerate(names)) and len(names) == 4
+    # continuing an interrupted run: what is gone already is not an error
+    res = env("upload", remove=[[wrong, f"{C}/261101_X1/x1.bin"]])
+    assert res["x1.bin"]["status"] == "removed"
+
+
+def test_removal_checks_everything_again(env, old_file, tmp_path):
+    _mixed_up(env, old_file)
+    wrong, right = f"{C}/261101_X2/x1.bin", f"{C}/261101_X1/x1.bin"
+    before = set(env.mango.objects)
+
+    def outcome(remote, also):
+        env("upload", remove=[[remote, also]], confirm="DELETE")
+        return [e["status"] for e in env.events if e["type"] == "result"
+                and e["path"] == remote and e["status"] in ("kept", "removed")]
+    env.mango.objects[right].data[:] = b"0ne"        # damaged; registered checksum is stale
+    assert outcome(wrong, right) == ["kept"]
+    env.mango.objects[right].data[:] = b"one"
+    env.mango.objects[right].checksum = env.mango.objects[wrong].checksum
+    assert outcome(wrong, f"{C}/gone.bin") == ["kept"]
+    assert outcome("/gbiomed/home/OTHER/a.bin", "") == ["kept"]
+    assert outcome(f"{C}/261109_X/a.bin", "") == ["kept"]
+    f = old_file("TDMS/261101_X2/x1.bin", b"one")    # it is on this PC after all
+    assert outcome(wrong, right) == ["kept"]
+    f.unlink()
+    assert set(env.mango.objects) == before
+    assert outcome(wrong, right) == ["removed"]

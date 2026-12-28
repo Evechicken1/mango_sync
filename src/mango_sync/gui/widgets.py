@@ -9,7 +9,7 @@ from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView,
-    QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QTableWidget,
+    QInputDialog, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QTableWidget,
     QTableWidgetItem, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -90,6 +90,7 @@ STATUS = {
     "safe": ("Safe on ManGO", "#2f7d3b"), "incomplete": ("Incomplete on ManGO", "#8a5a00"),
     "not uploaded": ("Not uploaded", "#b3261e"), "differs": ("Differs", "#b3261e"),
     "empty": ("Empty", "#666a71"), "skipped": ("Skipped", "#666a71"),
+    "extra": ("Only on ManGO", "#8a5a00"), "removed": ("Removed from ManGO", "#2f7d3b"),
 }
 
 
@@ -438,6 +439,7 @@ class Results(QWidget):
     """The outcome per file, problems first; identical files are only counted."""
 
     replace = Signal(list)
+    remove = Signal(list)
     MAX_ROWS = 3000
     QUIET = {"identical", "present"}
 
@@ -449,19 +451,30 @@ class Results(QWidget):
         self.conflict_text = label("", "warn")
         self.conflicts = table(["", "File", "This PC", there], 1)
         self.replace_btn = button("Replace the ticked files…", self._replace)
+        self.extra_text = label("", "warn")
+        self.extras = table(["", "File on ManGO", "Size, date", "Same file also in"], 1)
+        self.extras.setTextElideMode(Qt.ElideLeft)      # the file name matters most
+        self.extras.setWordWrap(False)
+        self.remove_btn = button("Remove the ticked files and upload again…", self._remove)
+        self.tick_btn = button("Tick all that have another copy", self._tick_copies, "link")
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         for w in (self.summary, self.list, self.conflict_text, self.conflicts):
             v.addWidget(w)
         v.addLayout(row(self.replace_btn, stretch=True))
+        for w in (self.extra_text, self.extras):
+            v.addWidget(w)
+        v.addLayout(row(self.remove_btn, self.tick_btn, stretch=True))
         self.clear()
 
     def clear(self):
         self.counts, self.rows = {}, []
         self.list.setRowCount(0)
         self.conflicts.setRowCount(0)
+        self.extras.setRowCount(0)
         self.summary.setText("")
         self._show_conflicts()
+        self._show_extras()
 
     def _show_conflicts(self):
         n = self.conflicts.rowCount()
@@ -471,6 +484,50 @@ class Results(QWidget):
             f"{plural(n, 'file differs', 'files differ')} from the copy already on "
             f"{self.there}. Nothing was replaced. Tick a file only if you are sure it "
             "should be replaced.")
+
+    def _show_extras(self, source="local"):
+        n = self.extras.rowCount()
+        for w in (self.extra_text, self.extras, self.remove_btn, self.tick_btn):
+            w.setVisible(bool(n))
+        where = "on the scratch drive" if source == "scratch" else "on this PC"
+        self.extra_text.setText(
+            f"{plural(n, 'file is', 'files are')} in a session folder on ManGO but not in the "
+            f"same folder {where}. Should they be there? Nothing was removed. Tick the files "
+            "that do not belong there.")
+
+    def _extra_items(self):
+        return [(self.extras.item(r, 0), self.extras.item(r, 1).data(Qt.UserRole))
+                for r in range(self.extras.rowCount())]
+
+    def _tick_copies(self):
+        for box, e in self._extra_items():
+            if e["also"]:
+                box.setCheckState(Qt.Checked)
+
+    def _remove(self):
+        chosen = [e for box, e in self._extra_items() if box.checkState() == Qt.Checked]
+        if not chosen:
+            return
+        names = "\n".join("/".join(e["path"].split("/")[-2:]) for e in chosen[:8])
+        more = f"\n… and {len(chosen) - 8} more" if len(chosen) > 8 else ""
+        single = sum(not e["also"] for e in chosen)
+        folders = sorted({e["path"].split("/")[-2] for e in chosen})
+        text = (f"Remove {plural(len(chosen), 'file', 'files')} from ManGO?\n\n{names}{more}\n\n"
+                "They are deleted for good, not moved to the trash. After that, "
+                f"{', '.join(folders[:5])}{'…' if len(folders) > 5 else ''} is compared again and "
+                "whatever is missing on ManGO is uploaded.")
+        if single:
+            word, ok = QInputDialog.getText(
+                self, "Remove from ManGO", text + "\n\nWARNING: no other copy was found for "
+                f"{plural(single, 'file', 'files')}. That data may be lost.\n"
+                "Type DELETE to continue:")
+            if not ok or word.strip() != "DELETE":
+                return
+        elif QMessageBox.question(self, "Remove from ManGO", text,
+                                  QMessageBox.Yes | QMessageBox.No,
+                                  QMessageBox.No) != QMessageBox.Yes:
+            return
+        self.remove.emit(chosen)
 
     def add(self, e):
         status = e["status"]
@@ -485,6 +542,16 @@ class Results(QWidget):
                 self.conflicts.setItem(
                     r, c, cell(f"{human(e[side + '_size'])}, {e[side + '_date']}"))
             self._show_conflicts()
+        elif status == "extra":
+            r = self.extras.rowCount()
+            self.extras.insertRow(r)
+            self.extras.setItem(r, 0, check_cell())
+            self.extras.setItem(r, 1, cell(e["path"], data=e))
+            self.extras.setItem(r, 2, cell(f"{human(e['size'])}, {e['date']}"))
+            # the folder is enough here; the full path is in the tooltip
+            self.extras.setItem(r, 3, cell(e["also"].split("/")[-2], tip=e["also"]) if e["also"]
+                                else cell("no other copy found", "#b3261e"))
+            self._show_extras(e["source"])
         elif status not in self.QUIET and self.list.rowCount() < self.MAX_ROWS:
             text, colour = STATUS[status]
             r = self.list.rowCount()
