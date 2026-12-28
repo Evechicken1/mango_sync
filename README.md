@@ -49,6 +49,10 @@ send. `raw_data\<folder>` goes to `raw/<folder>` on ManGO and `preprocessed_data
 to `preprocessed/<folder>`, the same places Clean up checks. Nothing is ticked at first,
 because the scratch drive is shared: use **Preview** to see what would be sent.
 
+**Tick many at once** in Clean up: type part of a name or date in the filter and press
+*Tick all shown*, or select rows with Shift or Ctrl and press Space. Only sessions that are
+safe on ManGO can be ticked.
+
 Make the scratch copy before you clean up: once a session is deleted from this PC, it can
 only come from ManGO.
 

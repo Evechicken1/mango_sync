@@ -5,7 +5,7 @@ import os
 import re
 import time
 
-from PySide6.QtCore import Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QDesktopServices, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QDialog, QDialogButtonBox, QFileDialog, QHBoxLayout, QHeaderView,
@@ -190,6 +190,60 @@ def check_cell(checked=False, enabled=True):
     if enabled:
         i.setCheckState(Qt.Checked if checked else Qt.Unchecked)
     return i
+
+
+class TickBar(QWidget):
+    """Tick many rows of a table (tick boxes in column 0) at once: a filter, "tick all
+    shown" and "untick all"; in the table, Space ticks or unticks the selected rows."""
+
+    def __init__(self, tbl, example, on_change=None):
+        super().__init__()
+        self.table, self.on_change = tbl, on_change or (lambda: None)
+        self.find = QLineEdit()
+        self.find.setPlaceholderText(f"Filter, for example {example}")
+        self.find.textChanged.connect(lambda _: self.apply())
+        self.setLayout(row(self.find, button("Tick all shown", lambda: self.tick(True), "link"),
+                           button("Untick all", lambda: self.tick(False), "link")))
+        tbl.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        tbl.setToolTip("To tick several rows: select them with Shift or Ctrl and press Space.")
+        tbl.installEventFilter(self)
+
+    def apply(self):
+        """Show only the rows that contain the filter text."""
+        want = self.find.text().strip().lower()
+        for r in range(self.table.rowCount()):
+            text = " ".join(self.table.item(r, c).text()
+                            for c in range(1, self.table.columnCount())).lower()
+            self.table.setRowHidden(r, want not in text)
+
+    def shown(self):
+        """Rows that can be ticked and are not hidden by the filter."""
+        return [r for r in range(self.table.rowCount()) if not self.table.isRowHidden(r)
+                and self.table.item(r, 0).flags() & Qt.ItemIsEnabled]
+
+    def _set(self, rows, on):
+        self.table.blockSignals(True)       # one update at the end instead of one per row
+        for r in rows:
+            if self.table.item(r, 0).flags() & Qt.ItemIsEnabled:
+                self.table.item(r, 0).setCheckState(Qt.Checked if on else Qt.Unchecked)
+        self.table.blockSignals(False)
+        self.table.viewport().update()
+        self.on_change()
+
+    def tick(self, on):
+        """Tick what is shown; untick everything, so nothing stays ticked out of sight."""
+        self._set(self.shown() if on else range(self.table.rowCount()), on)
+
+    def toggle_selected(self):
+        chosen = {i.row() for i in self.table.selectionModel().selectedRows()}
+        rows = [r for r in self.shown() if r in chosen]
+        self._set(rows, any(self.table.item(r, 0).checkState() != Qt.Checked for r in rows))
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.KeyPress and event.key() == Qt.Key_Space:
+            self.toggle_selected()
+            return True
+        return super().eventFilter(obj, event)
 
 
 class PathEdit(QWidget):
@@ -455,6 +509,7 @@ class Results(QWidget):
         self.extras = table(["", "File on ManGO", "Size, date", "Same file also in"], 1)
         self.extras.setTextElideMode(Qt.ElideLeft)      # the file name matters most
         self.extras.setWordWrap(False)
+        self.extra_bar = TickBar(self.extras, "261227_KK193")
         self.remove_btn = button("Remove the ticked files and upload again…", self._remove)
         self.tick_btn = button("Tick all that have another copy", self._tick_copies, "link")
         v = QVBoxLayout(self)
@@ -462,7 +517,7 @@ class Results(QWidget):
         for w in (self.summary, self.list, self.conflict_text, self.conflicts):
             v.addWidget(w)
         v.addLayout(row(self.replace_btn, stretch=True))
-        for w in (self.extra_text, self.extras):
+        for w in (self.extra_text, self.extra_bar, self.extras):
             v.addWidget(w)
         v.addLayout(row(self.remove_btn, self.tick_btn, stretch=True))
         self.clear()
@@ -472,6 +527,7 @@ class Results(QWidget):
         self.list.setRowCount(0)
         self.conflicts.setRowCount(0)
         self.extras.setRowCount(0)
+        self.extra_bar.find.clear()
         self.summary.setText("")
         self._show_conflicts()
         self._show_extras()
@@ -487,8 +543,10 @@ class Results(QWidget):
 
     def _show_extras(self, source="local"):
         n = self.extras.rowCount()
-        for w in (self.extra_text, self.extras, self.remove_btn, self.tick_btn):
+        for w in (self.extra_text, self.extra_bar, self.extras, self.remove_btn, self.tick_btn):
             w.setVisible(bool(n))
+        if self.extra_bar.find.text():
+            self.extra_bar.apply()          # a row that arrived while a filter was set
         where = "on the scratch drive" if source == "scratch" else "on this PC"
         self.extra_text.setText(
             f"{plural(n, 'file is', 'files are')} in a session folder on ManGO but not in the "
@@ -500,9 +558,9 @@ class Results(QWidget):
                 for r in range(self.extras.rowCount())]
 
     def _tick_copies(self):
-        for box, e in self._extra_items():
-            if e["also"]:
-                box.setCheckState(Qt.Checked)
+        for r in self.extra_bar.shown():
+            if self.extras.item(r, 1).data(Qt.UserRole)["also"]:
+                self.extras.item(r, 0).setCheckState(Qt.Checked)
 
     def _remove(self):
         chosen = [e for box, e in self._extra_items() if box.checkState() == Qt.Checked]

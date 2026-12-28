@@ -16,7 +16,7 @@ from .. import __version__, worker
 from ..core import config, jobs
 from .runner import Job
 from .widgets import (
-    STATUS, LoginPanel, PathEdit, Progress, Results, button, cell, check_cell, human, label,
+    STATUS, LoginPanel, PathEdit, Progress, Results, TickBar, button, cell, check_cell, human, label,
     plural, row, set_look, table,
 )
 
@@ -443,6 +443,8 @@ class CleanupPage(JobPage):
         self.units = table(["", "Session", "Status", "Size", "On scratch", "Details"], 5)
         self.delete_btn = button("Delete the ticked sessions…", self._delete, "danger")
         self.total = label("", "small", False)
+        self.bar = TickBar(self.units, "2612 or KK191", self._sum)
+        self.v.insertWidget(self.v.indexOf(self.results), self.bar)
         self.v.insertWidget(self.v.indexOf(self.results), self.units, 3)
         self.v.insertLayout(self.v.indexOf(self.results),
                             row(self.delete_btn, self.total, stretch=True))
@@ -451,6 +453,7 @@ class CleanupPage(JobPage):
 
     def _clear(self):
         self.units.setRowCount(0)
+        self.bar.find.clear()
         self.results.hide()
         self._sum()
 
@@ -512,7 +515,10 @@ class CleanupPage(JobPage):
         chosen = self.ticked()
         size = human(sum(u["bytes"] for u in chosen))
         warn = [u["name"] for u in chosen if u.get("on_scratch") is False]
-        text = f"Delete {plural(len(chosen), 'session', 'sessions')}, {size}?\n"
+        names = "\n".join(f"{u['label']}/{u['name']}" for u in chosen[:15])
+        more = f"\n… and {len(chosen) - 15} more" if len(chosen) > 15 else ""
+        text = (f"Delete {plural(len(chosen), 'session', 'sessions')}, {size}?\n\n"
+                f"{names}{more}\n")
         if warn:
             text += ("\nNot on the scratch drive yet: " + ", ".join(warn[:10]) +
                      ("…" if len(warn) > 10 else "") +

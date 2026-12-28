@@ -106,3 +106,50 @@ def test_extra_files_are_asked_about(app, monkeypatch):
         ["/z/TDMS/X2/a.bin", "/z/TDMS/X1/a.bin"], ["/z/TDMS/X2/b.bin", ""]]
     r.clear()
     assert r.extras.isHidden()
+
+
+def _cleanup_page(app, units):
+    from types import SimpleNamespace as NS
+
+    from mango_sync.gui.pages import CleanupPage
+    page = CleanupPage(NS(settings=None, queue=NS(current=None, waiting=[])))
+    page._show([dict({"label": "TDMS", "path": "p/" + n, "files": 2, "bytes": 10, "reason": "",
+                      "status": s}, name=n) for n, s in units])
+    return page
+
+
+def test_tick_many_sessions_at_once(app):
+    page = _cleanup_page(app, [("261222_KK191", "safe"), ("261227_KK191", "safe"),
+                               ("261227_KK193", "safe"), ("261228_KK191", "incomplete")])
+
+    def ticked():
+        return sorted(u["name"] for u in page.ticked())
+    page.bar.tick(True)
+    assert ticked() == ["261222_KK191", "261227_KK191", "261227_KK193"]     # only safe ones
+    assert "3 ticked" in page.total.text() and page.delete_btn.isEnabled()
+    page.bar.find.setText("kk193")
+    page.bar.tick(False)                     # also what the filter hides
+    assert ticked() == [] and not page.delete_btn.isEnabled()
+    page.bar.tick(True)
+    assert ticked() == ["261227_KK193"]      # only what is shown
+    page.bar.find.setText("")
+    page.bar.tick(False)
+    page.units.selectAll()
+    space = widgets.QEvent.KeyPress
+    from PySide6.QtGui import QKeyEvent
+    for want in (3, 0):                      # Space ticks the selected rows, then unticks
+        app.sendEvent(page.units, QKeyEvent(space, widgets.Qt.Key_Space,
+                                            widgets.Qt.NoModifier, " "))
+        assert len(ticked()) == want
+
+
+def test_deleting_names_the_sessions(app, monkeypatch):
+    from mango_sync.gui import pages
+    page, asked = _cleanup_page(app, [("261222_KK191", "safe"), ("261227_KK193", "safe")]), []
+    monkeypatch.setattr(pages.jobs, "is_fixed_drive", lambda p: True)
+    monkeypatch.setattr(pages.QMessageBox, "question",
+                        lambda *a: asked.append(a[2]) or pages.QMessageBox.No)
+    page.bar.find.setText("KK193")
+    page.bar.tick(True)
+    page._delete()
+    assert "TDMS/261227_KK193" in asked[0] and "KK191" not in asked[0]
